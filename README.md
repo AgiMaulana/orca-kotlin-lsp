@@ -1,6 +1,8 @@
 # Kotlin LSP for Orca
 
-JetBrains Kotlin Language Server (`kotlin-lsp`) integration for [Orca](https://orca.dev), combining:
+Built to help Android developers moving from Android Studio to [Orca](https://orca.dev) enjoy a **seamless, intuitive, and familiar** experience—bringing Android Studio-style Kotlin navigation, shortcuts, and diagnostics into Orca with zero friction.
+
+Powered by JetBrains Kotlin Language Server (`kotlin-lsp`), this plugin combines:
 
 1. **Custom `.kt` / `.kts` Editor** (offline CodeMirror 6) with **Cmd+Click** go-to-definition, **Find Usages**, **Incoming Callers**, **Implementations**, **Hover types/KDoc**, inline **Diagnostics**, and exact line-jump navigation.
 2. **Sidebar Panel & Status Bar** for browsing usages/callers, searching workspace symbols, viewing diagnostics, and monitoring/restarting the LSP daemon.
@@ -23,6 +25,9 @@ JetBrains Kotlin Language Server (`kotlin-lsp`) integration for [Orca](https://o
 | Find Usages / References | `Shift+F12` or `Alt+F7` |
 | Go to Implementations | `Cmd+Alt+B` |
 | Incoming Call Hierarchy | `Ctrl+Alt+H` |
+| Refactor This Menu | `Ctrl+T` (macOS) / `Ctrl+Alt+Shift+T` |
+| Refactor: Rename… | `Shift+F6` or `F2` |
+| Refactor: Safe Delete… | `Alt+Backspace` / `Alt+Delete` |
 
 ## Bundled MCP Tools (for Orca Agents)
 

@@ -44,6 +44,70 @@ export interface LspDiagnostic {
   message: string
 }
 
+export interface LspTextEdit {
+  range: LspRange
+  newText: string
+}
+
+export interface LspTextDocumentEdit {
+  textDocument: { uri: string; version?: number | null }
+  edits: LspTextEdit[]
+}
+
+export interface LspCreateFile {
+  kind: 'create'
+  uri: string
+  options?: { overwrite?: boolean; ignoreIfExists?: boolean }
+}
+
+export interface LspRenameFile {
+  kind: 'rename'
+  oldUri: string
+  newUri: string
+  options?: { overwrite?: boolean; ignoreIfExists?: boolean }
+}
+
+export interface LspDeleteFile {
+  kind: 'delete'
+  uri: string
+  options?: { recursive?: boolean; ignoreIfNotExists?: boolean }
+}
+
+export type LspDocumentChange =
+  | LspTextDocumentEdit
+  | LspCreateFile
+  | LspRenameFile
+  | LspDeleteFile
+
+export interface LspWorkspaceEdit {
+  changes?: Record<string, LspTextEdit[]>
+  documentChanges?: LspDocumentChange[]
+}
+
+export interface LspPrepareRenameResult {
+  range: LspRange
+  placeholder?: string
+  defaultBehavior?: boolean
+}
+
+export interface LspCodeAction {
+  title: string
+  kind?: string
+  isPreferred?: boolean
+  edit?: LspWorkspaceEdit
+  command?: { title?: string; command: string; arguments?: unknown[] }
+  data?: unknown
+}
+
+export interface LspDocumentSymbolTree {
+  name: string
+  kind: number
+  detail?: string
+  range: LspRange
+  selectionRange: LspRange
+  children?: LspDocumentSymbolTree[]
+}
+
 export interface LspSymbol {
   name: string
   kind: number
@@ -173,6 +237,11 @@ export class KotlinLspClient {
         capabilities: {
           window: { workDoneProgress: true },
           workspace: {
+            applyEdit: true,
+            workspaceEdit: {
+              documentChanges: true,
+              resourceOperations: ['create', 'rename', 'delete']
+            },
             symbol: { symbolKind: { valueSet: Array.from({ length: 26 }, (_, i) => i + 1) } }
           },
           textDocument: {
@@ -181,6 +250,21 @@ export class KotlinLspClient {
             typeDefinition: { linkSupport: true },
             implementation: { linkSupport: true },
             references: {},
+            rename: { prepareSupport: true },
+            codeAction: {
+              codeActionLiteralSupport: {
+                codeActionKind: {
+                  valueSet: [
+                    'quickfix',
+                    'refactor',
+                    'refactor.extract',
+                    'refactor.inline',
+                    'refactor.rewrite'
+                  ]
+                }
+              },
+              resolveSupport: { properties: ['edit'] }
+            },
             hover: { contentFormat: ['markdown', 'plaintext'] },
             documentSymbol: { hierarchicalDocumentSymbolSupport: true },
             callHierarchy: {},
@@ -351,6 +435,145 @@ export class KotlinLspClient {
         callSites: []
       },
       calls
+    }
+  }
+
+  async prepareRename(
+    filePath: string,
+    line: number,
+    character: number,
+    text?: string
+  ): Promise<LspPrepareRenameResult | null> {
+    const uri = await this.ensureOpen(filePath, text)
+    const raw = (await this.request('textDocument/prepareRename', {
+      textDocument: { uri },
+      position: { line, character }
+    })) as Record<string, unknown> | null
+    if (!raw || typeof raw !== 'object') return null
+    if ('defaultBehavior' in raw && raw.defaultBehavior === true) {
+      return {
+        range: { start: { line, character }, end: { line, character } },
+        defaultBehavior: true
+      }
+    }
+    if ('range' in raw && raw.range && typeof raw.range === 'object') {
+      return {
+        range: raw.range as LspRange,
+        placeholder: typeof raw.placeholder === 'string' ? raw.placeholder : undefined
+      }
+    }
+    if ('start' in raw && 'end' in raw) {
+      return {
+        range: raw as unknown as LspRange
+      }
+    }
+    return null
+  }
+
+  async rename(
+    filePath: string,
+    line: number,
+    character: number,
+    newName: string,
+    text?: string
+  ): Promise<LspWorkspaceEdit | null> {
+    const uri = await this.ensureOpen(filePath, text)
+    const raw = (await this.request('textDocument/rename', {
+      textDocument: { uri },
+      position: { line, character },
+      newName
+    })) as LspWorkspaceEdit | null
+    return raw ?? null
+  }
+
+  async codeActions(
+    filePath: string,
+    range: LspRange,
+    only?: string[],
+    text?: string
+  ): Promise<LspCodeAction[]> {
+    const uri = await this.ensureOpen(filePath, text)
+    const diagnostics = (this.diagnosticsByUri.get(uri) || []).filter(
+      (d) => d.range.end.line >= range.start.line && d.range.start.line <= range.end.line
+    )
+    const raw = (await this.request('textDocument/codeAction', {
+      textDocument: { uri },
+      range,
+      context: {
+        diagnostics,
+        ...(only && only.length > 0 ? { only } : {})
+      }
+    })) as unknown[] | null
+    if (!Array.isArray(raw)) return []
+    const out: LspCodeAction[] = []
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue
+      const obj = item as Record<string, unknown>
+      if (typeof obj.title !== 'string') continue
+      // Skip bare Command objects without edit/kind unless they look like refactorings
+      if ('edit' in obj || 'kind' in obj || 'data' in obj) {
+        out.push(obj as unknown as LspCodeAction)
+      }
+    }
+    return out
+  }
+
+  async resolveCodeAction(action: LspCodeAction): Promise<LspCodeAction> {
+    if (action.edit) return action
+    try {
+      const resolved = (await this.request('codeAction/resolve', action)) as LspCodeAction | null
+      return resolved ?? action
+    } catch {
+      return action
+    }
+  }
+
+  async documentSymbolTree(filePath: string, text?: string): Promise<LspDocumentSymbolTree[]> {
+    const uri = await this.ensureOpen(filePath, text)
+    const raw = (await this.request('textDocument/documentSymbol', {
+      textDocument: { uri }
+    })) as unknown[] | null
+    if (!Array.isArray(raw)) return []
+    const convert = (items: unknown[]): LspDocumentSymbolTree[] => {
+      const out: LspDocumentSymbolTree[] = []
+      for (const item of items) {
+        if (!item || typeof item !== 'object') continue
+        const s = item as Record<string, unknown>
+        if (s.range && s.selectionRange) {
+          out.push({
+            name: String(s.name || ''),
+            kind: Number(s.kind || 0),
+            detail: typeof s.detail === 'string' ? s.detail : undefined,
+            range: s.range as LspRange,
+            selectionRange: s.selectionRange as LspRange,
+            children: Array.isArray(s.children) ? convert(s.children) : undefined
+          })
+        } else if (s.location && typeof s.location === 'object') {
+          const loc = s.location as LspLocation
+          out.push({
+            name: String(s.name || ''),
+            kind: Number(s.kind || 0),
+            range: loc.range,
+            selectionRange: loc.range
+          })
+        }
+      }
+      return out
+    }
+    return convert(raw)
+  }
+
+  closeDocument(filePath: string): void {
+    const absPath = path.isAbsolute(filePath)
+      ? filePath
+      : path.resolve(this.workspaceRoot, filePath)
+    const uri = pathToFileURL(absPath).href
+    if (!this.openedDocs.has(uri)) return
+    this.openedDocs.delete(uri)
+    try {
+      this.notify('textDocument/didClose', { textDocument: { uri } })
+    } catch {
+      // ignore if disconnected
     }
   }
 

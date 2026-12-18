@@ -1,14 +1,34 @@
+import fs from 'node:fs'
 import path from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
   DiagnosticItem,
   LspStatusSnapshot,
   PendingNavigation,
-  ReferencesSnapshot
+  ReferencesSnapshot,
+  SafeDeleteUsageItem
 } from './protocol.ts'
-import { KotlinLspClient, type IndexingState } from './lsp/client.ts'
+import {
+  KotlinLspClient,
+  type IndexingState,
+  type LspCodeAction,
+  type LspRange
+} from './lsp/client.ts'
 import { ensureDaemon, KotlinLspError, stopDaemon, type DaemonEndpoint } from './lsp/daemon.ts'
 import { invalidateWorkspaceIndex, resolveKotlinFile } from './lsp/resolver.ts'
+import {
+  buildRefactorPreview,
+  buildSafeDeleteWorkspaceEdit,
+  classifyUsageForSafeDelete,
+  executeWorkspaceEdit,
+  expandDeclarationDeletionRange,
+  fallbackDeclarationRange,
+  findDeclarationSymbol,
+  isValidKotlinIdentifier,
+  undoWorkspaceEdit,
+  type AppliedFileUpdate,
+  type RefactorUndoSnapshot
+} from './refactor.ts'
 
 interface ActiveWorkspace {
   id: string
@@ -51,6 +71,19 @@ interface NavPoint {
 const MAX_NAV_HISTORY = 100
 const navBackStack: NavPoint[] = []
 const navForwardStack: NavPoint[] = []
+
+const MAX_UNDO_HISTORY = 20
+const refactorUndoStack: RefactorUndoSnapshot[] = []
+let cachedCodeActions = new Map<string, LspCodeAction>()
+let codeActionSeq = 1
+
+interface CachedSafeDeletePlan {
+  symbolName: string
+  declarationPath: string
+  declarationRange: LspRange
+  usages: SafeDeleteUsageItem[]
+}
+let lastSafeDeletePlan: CachedSafeDeletePlan | null = null
 
 function pushNavBack(point: NavPoint): void {
   const top = navBackStack[navBackStack.length - 1]
@@ -798,6 +831,575 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('lsp.getLastReferences', async () => lastReferences)
+
+  async function syncAppliedUpdates(
+    session: WorkspaceSession,
+    updates: AppliedFileUpdate[]
+  ): Promise<void> {
+    let structureChanged = false
+    for (const u of updates) {
+      if (u.deleted) {
+        session.client.closeDocument(u.path)
+        structureChanged = true
+      } else if (u.renamedTo) {
+        session.client.closeDocument(u.path)
+        if (u.text !== undefined) {
+          await session.client.ensureOpen(u.renamedTo, u.text).catch(() => {})
+        }
+        structureChanged = true
+      } else if (u.text !== undefined) {
+        await session.client.ensureOpen(u.path, u.text).catch(() => {})
+      }
+    }
+    if (structureChanged) {
+      invalidateWorkspaceIndex(session.workspace.root)
+    }
+    if (updates.length > 0) {
+      orca.panels.post('lsp.filesUpdated', { files: updates })
+    }
+  }
+
+  function pushUndoSnapshot(snapshot: RefactorUndoSnapshot): void {
+    refactorUndoStack.push(snapshot)
+    if (refactorUndoStack.length > MAX_UNDO_HISTORY) {
+      refactorUndoStack.shift()
+    }
+  }
+
+  orca.panels.handle('lsp.prepareRename', async ({ path: filePath, line, character, text }) => {
+    const session = await ensureSession(orca)
+    const indexing = session.client.getState().state === 'indexing'
+    try {
+      const prepared = await session.client.prepareRename(filePath, line, character, text)
+      if (!prepared) {
+        return {
+          canRename: false,
+          indexing,
+          reason: indexing
+            ? 'Kotlin LSP is still indexing…'
+            : 'This symbol cannot be renamed here'
+        }
+      }
+      return {
+        canRename: true,
+        placeholder: prepared.placeholder,
+        range: prepared.range,
+        indexing
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      // Some kotlin-lsp versions don't implement prepareRename; fall back gracefully
+      if (/method not found|unsupported|not supported/i.test(msg)) {
+        return { canRename: true, indexing }
+      }
+      return {
+        canRename: false,
+        indexing,
+        reason: msg
+      }
+    }
+  })
+
+  orca.panels.handle('lsp.renamePreview', async ({ path: filePath, line, character, newName, text }) => {
+    const check = isValidKotlinIdentifier(newName)
+    if (!check.valid) {
+      return { ok: false, error: check.reason, indexing: false }
+    }
+    const session = await ensureSession(orca)
+    const indexing = session.client.getState().state === 'indexing'
+    try {
+      const edit = await session.client.rename(filePath, line, character, newName.trim(), text)
+      if (!edit) {
+        return {
+          ok: false,
+          error: indexing
+            ? 'Kotlin LSP is still indexing…'
+            : 'Kotlin LSP returned no rename edits for this symbol',
+          indexing
+        }
+      }
+      const overrides = text !== undefined ? new Map([[filePath, text]]) : undefined
+      const preview = buildRefactorPreview(session.workspace.root, edit, overrides)
+      if (preview.totalEdits === 0 && preview.fileOps.length === 0) {
+        return {
+          ok: false,
+          error: 'No occurrences found to rename',
+          indexing
+        }
+      }
+      return { ok: true, indexing, preview }
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+        indexing
+      }
+    }
+  })
+
+  orca.panels.handle('lsp.renameApply', async ({ path: filePath, line, character, newName, text }) => {
+    const check = isValidKotlinIdentifier(newName)
+    if (!check.valid) {
+      return {
+        ok: false,
+        error: check.reason,
+        indexing: false,
+        totalEdits: 0,
+        affectedFiles: 0,
+        canUndo: refactorUndoStack.length > 0
+      }
+    }
+    const session = await ensureSession(orca)
+    const indexing = session.client.getState().state === 'indexing'
+    try {
+      const trimmedName = newName.trim()
+      const edit = await session.client.rename(filePath, line, character, trimmedName, text)
+      if (!edit) {
+        return {
+          ok: false,
+          error: indexing
+            ? 'Kotlin LSP is still indexing…'
+            : 'Kotlin LSP returned no rename edits for this symbol',
+          indexing,
+          totalEdits: 0,
+          affectedFiles: 0,
+          canUndo: refactorUndoStack.length > 0
+        }
+      }
+      const overrides = text !== undefined ? new Map([[filePath, text]]) : undefined
+      const preview = buildRefactorPreview(session.workspace.root, edit, overrides)
+      if (preview.totalEdits === 0 && preview.fileOps.length === 0) {
+        return {
+          ok: false,
+          error: 'No occurrences found to rename',
+          indexing,
+          totalEdits: 0,
+          affectedFiles: 0,
+          canUndo: refactorUndoStack.length > 0
+        }
+      }
+
+      const description = `Rename to '${trimmedName}' (${preview.totalEdits} ${preview.totalEdits === 1 ? 'edit' : 'edits'} in ${preview.affectedFiles} ${preview.affectedFiles === 1 ? 'file' : 'files'})`
+      const applied = executeWorkspaceEdit(edit, description, overrides)
+      pushUndoSnapshot(applied.undo)
+      await syncAppliedUpdates(session, applied.updatedFiles)
+
+      const currentUpdate = applied.updatedFiles.find((u) => u.path === filePath)
+      if (currentUpdate?.renamedTo) {
+        const relNew = path.relative(session.workspace.root, currentUpdate.renamedTo)
+        if (relNew && !relNew.startsWith('..') && !path.isAbsolute(relNew)) {
+          void orca.host
+            .call('editor.open', { workspaceId: session.workspace.id, path: relNew })
+            .catch(() => {})
+        }
+      }
+
+      return {
+        ok: true,
+        indexing,
+        totalEdits: applied.totalEdits,
+        affectedFiles: applied.affectedFiles,
+        description,
+        canUndo: true,
+        ...(currentUpdate?.text !== undefined ? { updatedCurrentText: currentUpdate.text } : {}),
+        ...(currentUpdate?.renamedTo ? { renamedCurrentTo: currentUpdate.renamedTo } : {})
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+        indexing,
+        totalEdits: 0,
+        affectedFiles: 0,
+        canUndo: refactorUndoStack.length > 0
+      }
+    }
+  })
+
+  async function computeSafeDeletePlan(
+    session: WorkspaceSession,
+    filePath: string,
+    line: number,
+    character: number,
+    symbolLabel?: string,
+    text?: string
+  ): Promise<{
+    plan?: CachedSafeDeletePlan & { declarationPreview: string; declarationRelPath: string }
+    error?: string
+  }> {
+    if (text !== undefined) {
+      await session.client.ensureOpen(filePath, text).catch(() => {})
+    }
+
+    // 1. Resolve declaration location (works whether cursor is on declaration or on a usage)
+    let declPath = filePath
+    let declLine = line
+    let declChar = character
+    try {
+      const defs = await session.client.definition(filePath, line, character)
+      if (defs.length > 0) {
+        const first = defs[0]
+        const rel = path.relative(session.workspace.root, first.path)
+        if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+          declPath = first.path
+          declLine = first.line
+          declChar = first.character
+        } else {
+          return { error: 'Cannot Safe Delete a symbol declared outside this workspace' }
+        }
+      }
+    } catch {
+      // fall back to cursor position
+    }
+
+    const declText =
+      declPath === filePath && text !== undefined
+        ? text
+        : fs.existsSync(declPath)
+          ? fs.readFileSync(declPath, 'utf8')
+          : ''
+    if (!declText) {
+      return { error: 'Could not read declaration file' }
+    }
+
+    // 2. Find exact declaration range via documentSymbol tree (with fallback)
+    let symbolName = symbolLabel || path.basename(declPath)
+    let declarationRange: LspRange
+    try {
+      const tree = await session.client.documentSymbolTree(declPath, declText)
+      const matched = findDeclarationSymbol(tree, declLine, declChar)
+      if (matched) {
+        symbolName = matched.name || symbolName
+        declarationRange = expandDeclarationDeletionRange(declText, matched.range)
+      } else {
+        declarationRange = fallbackDeclarationRange(declText, declLine)
+      }
+    } catch {
+      declarationRange = fallbackDeclarationRange(declText, declLine)
+    }
+
+    // 3. Collect all usages + incoming callers across workspace
+    const [refRes, callRes] = await Promise.allSettled([
+      session.client.references(declPath, declLine, declChar, false, declText),
+      session.client.callHierarchy(declPath, declLine, declChar, 'incoming', declText)
+    ])
+
+    const rawLocations = refRes.status === 'fulfilled' ? [...refRes.value] : []
+    if (callRes.status === 'fulfilled') {
+      for (const caller of callRes.value.calls) {
+        for (const site of caller.callSites) {
+          rawLocations.push({
+            path: caller.path,
+            relativePath: caller.relativePath,
+            uri: '',
+            line: site.line,
+            character: site.character,
+            endLine: site.line,
+            endCharacter: site.character,
+            preview: site.preview
+          })
+        }
+      }
+    }
+
+    // Filter out anything inside the declaration range itself and deduplicate by file+line
+    const seenLineKeys = new Set<string>()
+    const fileContentCache = new Map<string, string>()
+    fileContentCache.set(declPath, declText)
+    if (text !== undefined) fileContentCache.set(filePath, text)
+
+    const usages: SafeDeleteUsageItem[] = []
+    let idx = 0
+    for (const loc of rawLocations) {
+      if (
+        loc.path === declPath &&
+        loc.line >= declarationRange.start.line &&
+        loc.line <= declarationRange.end.line
+      ) {
+        continue
+      }
+      const lineKey = `${loc.path}:${loc.line}`
+      if (seenLineKeys.has(lineKey)) continue
+      seenLineKeys.add(lineKey)
+
+      let content = fileContentCache.get(loc.path)
+      if (content === undefined) {
+        content = fs.existsSync(loc.path) ? fs.readFileSync(loc.path, 'utf8') : ''
+        fileContentCache.set(loc.path, content)
+      }
+      if (!content) continue
+
+      usages.push(classifyUsageForSafeDelete(content, loc, idx++))
+    }
+
+    usages.sort((a, b) => a.relativePath.localeCompare(b.relativePath) || a.line - b.line)
+
+    const declLines = declText.split(/\r?\n/)
+    const declarationPreview = (declLines[declLine] || declLines[declarationRange.start.line] || '')
+      .trim()
+      .slice(0, 160)
+    const relDecl = path.relative(session.workspace.root, declPath)
+
+    return {
+      plan: {
+        symbolName,
+        declarationPath: declPath,
+        declarationRange,
+        declarationPreview,
+        declarationRelPath: relDecl && !relDecl.startsWith('..') ? relDecl : declPath,
+        usages
+      }
+    }
+  }
+
+  orca.panels.handle(
+    'lsp.safeDeleteInspect',
+    async ({ path: filePath, line, character, symbolLabel, text }) => {
+      const session = await ensureSession(orca)
+      const indexing = session.client.getState().state === 'indexing'
+      try {
+        const result = await computeSafeDeletePlan(session, filePath, line, character, symbolLabel, text)
+        if (!result.plan) {
+          return { ok: false, error: result.error, indexing, usages: [] }
+        }
+        lastSafeDeletePlan = {
+          symbolName: result.plan.symbolName,
+          declarationPath: result.plan.declarationPath,
+          declarationRange: result.plan.declarationRange,
+          usages: result.plan.usages
+        }
+        // Also publish usages to the sidebar References view if any exist
+        if (result.plan.usages.length > 0) {
+          lastReferences = {
+            symbolLabel: `${result.plan.symbolName} (Safe Delete usages)`,
+            originPath: result.plan.declarationPath,
+            originRelativePath: result.plan.declarationRelPath,
+            originLine: result.plan.declarationRange.start.line,
+            originCharacter: result.plan.declarationRange.start.character,
+            kind: 'references',
+            locations: result.plan.usages.map((u) => ({
+              path: u.path,
+              relativePath: u.relativePath,
+              line: u.line,
+              character: u.character,
+              endLine: u.line,
+              endCharacter: u.character,
+              preview: u.preview
+            }))
+          }
+          orca.panels.post('lsp.referencesUpdated', lastReferences)
+        }
+        return {
+          ok: true,
+          indexing,
+          symbolName: result.plan.symbolName,
+          declaration: {
+            path: result.plan.declarationPath,
+            relativePath: result.plan.declarationRelPath,
+            line: result.plan.declarationRange.start.line,
+            character: result.plan.declarationRange.start.character,
+            endLine: result.plan.declarationRange.end.line,
+            endCharacter: result.plan.declarationRange.end.character,
+            preview: result.plan.declarationPreview
+          },
+          usages: result.plan.usages
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+          indexing,
+          usages: []
+        }
+      }
+    }
+  )
+
+  orca.panels.handle(
+    'lsp.safeDeleteApply',
+    async ({ path: filePath, line, character, mode, selectedUsageIds, text }) => {
+      const session = await ensureSession(orca)
+      try {
+        let plan = lastSafeDeletePlan
+        if (!plan) {
+          const computed = await computeSafeDeletePlan(session, filePath, line, character, undefined, text)
+          if (!computed.plan) {
+            return {
+              ok: false,
+              error: computed.error || 'Could not resolve symbol for Safe Delete',
+              totalEdits: 0,
+              affectedFiles: 0,
+              canUndo: refactorUndoStack.length > 0
+            }
+          }
+          plan = {
+            symbolName: computed.plan.symbolName,
+            declarationPath: computed.plan.declarationPath,
+            declarationRange: computed.plan.declarationRange,
+            usages: computed.plan.usages
+          }
+        }
+
+        const edit = buildSafeDeleteWorkspaceEdit({
+          declarationPath: plan.declarationPath,
+          declarationRange: plan.declarationRange,
+          usages: plan.usages,
+          mode,
+          selectedUsageIds
+        })
+
+        const overrides = text !== undefined ? new Map([[filePath, text]]) : undefined
+        const deletedUsagesCount =
+          mode === 'declarationAndUsages'
+            ? selectedUsageIds
+              ? selectedUsageIds.length
+              : plan.usages.length
+            : 0
+        const description =
+          deletedUsagesCount > 0
+            ? `Safe Delete '${plan.symbolName}' (declaration + ${deletedUsagesCount} ${deletedUsagesCount === 1 ? 'usage' : 'usages'})`
+            : `Safe Delete '${plan.symbolName}'`
+
+        const applied = executeWorkspaceEdit(edit, description, overrides)
+        pushUndoSnapshot(applied.undo)
+        lastSafeDeletePlan = null
+        await syncAppliedUpdates(session, applied.updatedFiles)
+
+        const currentUpdate = applied.updatedFiles.find((u) => u.path === filePath)
+        return {
+          ok: true,
+          totalEdits: applied.totalEdits,
+          affectedFiles: applied.affectedFiles,
+          description,
+          canUndo: true,
+          ...(currentUpdate?.text !== undefined ? { updatedCurrentText: currentUpdate.text } : {})
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+          totalEdits: 0,
+          affectedFiles: 0,
+          canUndo: refactorUndoStack.length > 0
+        }
+      }
+    }
+  )
+
+  orca.panels.handle(
+    'lsp.refactorActions',
+    async ({ path: filePath, startLine, startCharacter, endLine, endCharacter, text }) => {
+      const ws = currentWorkspace
+      const existing = ws ? sessions.get(ws.root) : undefined
+      if (!existing || !existing.client.isConnected()) {
+        return { actions: [], indexing: true }
+      }
+      const indexing = existing.client.getState().state === 'indexing'
+      try {
+        const raw = await existing.client.codeActions(
+          filePath,
+          {
+            start: { line: startLine, character: startCharacter },
+            end: { line: endLine, character: endCharacter }
+          },
+          ['refactor'],
+          text
+        )
+        cachedCodeActions = new Map()
+        const actions = raw
+          .filter((a) => !/^rename\b/i.test(a.title) && !/^safe delete\b/i.test(a.title))
+          .slice(0, 8)
+          .map((a) => {
+            const id = `ca-${codeActionSeq++}`
+            cachedCodeActions.set(id, a)
+            return { id, title: a.title, kind: a.kind }
+          })
+        return { actions, indexing }
+      } catch {
+        return { actions: [], indexing }
+      }
+    }
+  )
+
+  orca.panels.handle('lsp.applyRefactorAction', async ({ actionId, currentPath }) => {
+    const action = cachedCodeActions.get(actionId)
+    if (!action) {
+      return {
+        ok: false,
+        error: 'Refactor action expired — reopen Refactor This',
+        totalEdits: 0,
+        affectedFiles: 0,
+        canUndo: refactorUndoStack.length > 0
+      }
+    }
+    const session = await ensureSession(orca)
+    try {
+      const resolved = await session.client.resolveCodeAction(action)
+      if (!resolved.edit) {
+        return {
+          ok: false,
+          error: `"${action.title}" did not return workspace edits`,
+          totalEdits: 0,
+          affectedFiles: 0,
+          canUndo: refactorUndoStack.length > 0
+        }
+      }
+      const applied = executeWorkspaceEdit(resolved.edit, action.title)
+      pushUndoSnapshot(applied.undo)
+      await syncAppliedUpdates(session, applied.updatedFiles)
+      const currentUpdate = currentPath
+        ? applied.updatedFiles.find((u) => u.path === currentPath)
+        : undefined
+      return {
+        ok: true,
+        totalEdits: applied.totalEdits,
+        affectedFiles: applied.affectedFiles,
+        description: action.title,
+        canUndo: true,
+        ...(currentUpdate?.text !== undefined ? { updatedCurrentText: currentUpdate.text } : {})
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+        totalEdits: 0,
+        affectedFiles: 0,
+        canUndo: refactorUndoStack.length > 0
+      }
+    }
+  })
+
+  orca.panels.handle('lsp.undoRefactor', async (input) => {
+    const snapshot = refactorUndoStack.pop()
+    if (!snapshot) {
+      return { ok: false, restoredFiles: 0, error: 'Nothing to undo' }
+    }
+    try {
+      const restored = undoWorkspaceEdit(snapshot)
+      const ws = currentWorkspace
+      const session = ws ? sessions.get(ws.root) : undefined
+      if (session && session.client.isConnected()) {
+        await syncAppliedUpdates(session, restored)
+      } else if (restored.length > 0) {
+        orca.panels.post('lsp.filesUpdated', { files: restored })
+      }
+      const currentUpdate = input?.currentPath
+        ? restored.find((u) => u.path === input.currentPath)
+        : undefined
+      return {
+        ok: true,
+        description: snapshot.description,
+        restoredFiles: restored.length,
+        ...(currentUpdate?.text !== undefined ? { updatedCurrentText: currentUpdate.text } : {})
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        restoredFiles: 0,
+        error: err instanceof Error ? err.message : String(err)
+      }
+    }
+  })
 }
 
 export async function deactivate(): Promise<void> {

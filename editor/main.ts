@@ -35,9 +35,12 @@ import {
 } from './vendor/codemirror.js'
 import type {
   DiagnosticItem,
+  FilesUpdatedEvent,
   LocationItem,
   LspStatusSnapshot,
-  PendingNavigation
+  PendingNavigation,
+  RefactorPreview,
+  SafeDeletePlanResponse
 } from '../src/protocol.ts'
 import {
   decideSmartNavigation,
@@ -74,9 +77,17 @@ const countDef = document.getElementById('count-def') as HTMLElement
 const countRefs = document.getElementById('count-refs') as HTMLElement
 const countCalls = document.getElementById('count-calls') as HTMLElement
 const countImpl = document.getElementById('count-impl') as HTMLElement
+const btnRefactor = document.getElementById('btn-refactor') as HTMLButtonElement
 const btnNavBack = document.getElementById('btn-nav-back') as HTMLButtonElement
 const btnNavForward = document.getElementById('btn-nav-forward') as HTMLButtonElement
 const contextMenuEl = document.getElementById('context-menu') as HTMLElement
+const refactorPopupEl = document.getElementById('refactor-popup') as HTMLElement
+const refactorPopupListEl = document.getElementById('refactor-popup-list') as HTMLElement
+const refactorModalEl = document.getElementById('refactor-modal') as HTMLElement
+const modalTitleEl = document.getElementById('modal-title') as HTMLElement
+const modalCloseBtn = document.getElementById('modal-close') as HTMLButtonElement
+const modalBodyEl = document.getElementById('modal-body') as HTMLElement
+const modalFooterEl = document.getElementById('modal-footer') as HTMLElement
 
 const isMac = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)
 
@@ -220,11 +231,63 @@ function isDarkMode(): boolean {
   return !document.documentElement.classList.contains('light')
 }
 
-function showToast(msg: string): void {
-  toastEl.textContent = msg
+function showToast(msg: string, opts?: { undoable?: boolean; durationMs?: number }): void {
+  toastEl.innerHTML = ''
+  const textSpan = document.createElement('span')
+  textSpan.textContent = msg
+  toastEl.appendChild(textSpan)
+
+  if (opts?.undoable) {
+    const undoBtn = document.createElement('button')
+    undoBtn.type = 'button'
+    undoBtn.className = 'toast-undo'
+    undoBtn.textContent = 'Undo'
+    undoBtn.addEventListener('click', () => {
+      toastEl.classList.remove('show')
+      void runUndoRefactor()
+    })
+    toastEl.appendChild(undoBtn)
+  }
+
   toastEl.classList.add('show')
   if (toastTimer !== null) window.clearTimeout(toastTimer)
-  toastTimer = window.setTimeout(() => toastEl.classList.remove('show'), 2600)
+  const duration = opts?.durationMs ?? (opts?.undoable ? 6500 : 2600)
+  toastTimer = window.setTimeout(() => toastEl.classList.remove('show'), duration)
+}
+
+function applyExternalDocumentText(nextText: string): void {
+  if (!view || nextText === view.state.doc.toString()) return
+  const prevAnchor = view.state.selection.main.anchor
+  const nextAnchor = Math.min(prevAnchor, nextText.length)
+  suppressEditorChange = true
+  try {
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: nextText },
+      selection: { anchor: nextAnchor }
+    })
+  } finally {
+    suppressEditorChange = false
+  }
+  lastScheduledKey = null
+  scheduleCursorInspect()
+}
+
+async function runUndoRefactor(): Promise<void> {
+  try {
+    const res = await orca.plugin.request('lsp.undoRefactor', {
+      currentPath: currentPath ?? undefined
+    })
+    if (!res.ok) {
+      showToast(res.error || 'Nothing to undo')
+      return
+    }
+    if (res.updatedCurrentText !== undefined) {
+      applyExternalDocumentText(res.updatedCurrentText)
+    }
+    showToast(`Undid: ${res.description || 'last refactoring'} (${res.restoredFiles} ${res.restoredFiles === 1 ? 'file' : 'files'})`)
+  } catch (err) {
+    showToast(`Undo failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
 }
 
 function updateStatusUi(status: LspStatusSnapshot): void {
@@ -922,6 +985,793 @@ async function runCallHierarchy(offset?: number): Promise<void> {
   }
 }
 
+// ============================================================================
+// Android Studio / IntelliJ Refactoring UI (Refactor This, Rename, Safe Delete)
+// ============================================================================
+
+interface RefactorPopupEntry {
+  kind: 'item' | 'section'
+  label: string
+  shortcut?: string
+  numKey?: string
+  disabled?: boolean
+  action?: () => void
+}
+
+let refactorPopupItems: Array<{ btn: HTMLButtonElement; numKey?: string; action: () => void }> = []
+let refactorPopupSelectedIdx = 0
+
+function closeRefactorPopup(): void {
+  if (!refactorPopupEl.classList.contains('open')) return
+  refactorPopupEl.classList.remove('open')
+  refactorPopupListEl.innerHTML = ''
+  refactorPopupItems = []
+}
+
+function updateRefactorPopupSelection(nextIdx: number): void {
+  if (refactorPopupItems.length === 0) return
+  refactorPopupSelectedIdx = (nextIdx + refactorPopupItems.length) % refactorPopupItems.length
+  refactorPopupItems.forEach((item, idx) => {
+    item.btn.classList.toggle('selected', idx === refactorPopupSelectedIdx)
+  })
+  refactorPopupItems[refactorPopupSelectedIdx].btn.focus()
+}
+
+function renderRefactorPopup(entries: RefactorPopupEntry[], anchor?: { x: number; y: number }): void {
+  refactorPopupListEl.innerHTML = ''
+  refactorPopupItems = []
+
+  for (const entry of entries) {
+    if (entry.kind === 'section') {
+      const sec = document.createElement('div')
+      sec.className = 'refactor-popup-section'
+      sec.textContent = entry.label
+      refactorPopupListEl.appendChild(sec)
+      continue
+    }
+
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = 'refactor-popup-item'
+    btn.setAttribute('role', 'menuitem')
+    btn.disabled = Boolean(entry.disabled)
+
+    const left = document.createElement('span')
+    left.className = 'refactor-popup-left'
+    const numSpan = document.createElement('span')
+    numSpan.className = 'refactor-popup-num'
+    numSpan.textContent = entry.numKey ?? ''
+    const labelSpan = document.createElement('span')
+    labelSpan.className = 'refactor-popup-label'
+    labelSpan.textContent = entry.label
+    left.appendChild(numSpan)
+    left.appendChild(labelSpan)
+    btn.appendChild(left)
+
+    if (entry.shortcut) {
+      const shortcutSpan = document.createElement('span')
+      shortcutSpan.className = 'refactor-popup-shortcut'
+      shortcutSpan.textContent = entry.shortcut
+      btn.appendChild(shortcutSpan)
+    }
+
+    const action = entry.action
+    if (!entry.disabled && action) {
+      const itemIdx = refactorPopupItems.length
+      refactorPopupItems.push({ btn, numKey: entry.numKey, action })
+      btn.addEventListener('mouseenter', () => {
+        refactorPopupSelectedIdx = itemIdx
+        refactorPopupItems.forEach((it, idx) => it.btn.classList.toggle('selected', idx === itemIdx))
+      })
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation()
+        closeRefactorPopup()
+        action()
+      })
+    }
+
+    refactorPopupListEl.appendChild(btn)
+  }
+
+  refactorPopupEl.style.left = '0px'
+  refactorPopupEl.style.top = '0px'
+  refactorPopupEl.classList.add('open')
+
+  const rect = refactorPopupEl.getBoundingClientRect()
+  const margin = 10
+  let x = anchor?.x
+  let y = anchor?.y
+  if (x === undefined || y === undefined) {
+    const coords = view ? view.coordsAtPos(view.state.selection.main.head) : null
+    if (coords) {
+      x = coords.left
+      y = coords.bottom + 6
+    } else {
+      x = Math.round((window.innerWidth - rect.width) / 2)
+      y = Math.round((window.innerHeight - rect.height) / 3)
+    }
+  }
+  const left = Math.max(margin, Math.min(x, window.innerWidth - rect.width - margin))
+  const top = Math.max(margin, Math.min(y, window.innerHeight - rect.height - margin))
+  refactorPopupEl.style.left = `${left}px`
+  refactorPopupEl.style.top = `${top}px`
+
+  if (refactorPopupItems.length > 0) {
+    updateRefactorPopupSelection(0)
+  }
+}
+
+async function openRefactorThisPopup(offset?: number, anchor?: { x: number; y: number }): Promise<void> {
+  closeContextMenu()
+  closeRefactorModal()
+  if (!view) return
+  if (isEditorReadOnly) {
+    showToast('Cannot refactor in a read-only editor')
+    return
+  }
+  const targetOffset = offset ?? view.state.selection.main.head
+  const pos = offsetToLspPosition(targetOffset)
+  const hasSymbol = Boolean(pos.word)
+
+  const baseEntries: RefactorPopupEntry[] = [
+    {
+      kind: 'item',
+      numKey: '1',
+      label: 'Rename…',
+      shortcut: isMac ? '⇧F6' : 'Shift+F6',
+      disabled: !hasSymbol,
+      action: () => void runRenameDialog(targetOffset)
+    },
+    {
+      kind: 'item',
+      numKey: '2',
+      label: 'Safe Delete…',
+      shortcut: isMac ? '⌥⌫' : 'Alt+Del',
+      disabled: !hasSymbol,
+      action: () => void runSafeDeleteDialog(targetOffset)
+    }
+  ]
+
+  renderRefactorPopup(baseEntries, anchor)
+
+  // Also fetch any context-aware refactorings from kotlin-lsp (Extract, Inline, etc.)
+  if (!currentPath) return
+  const sel = view.state.selection.main
+  const startPos = offsetToLspPosition(sel.from)
+  const endPos = offsetToLspPosition(sel.to)
+  try {
+    const res = await orca.plugin.request('lsp.refactorActions', {
+      path: currentPath,
+      startLine: startPos.line,
+      startCharacter: startPos.character,
+      endLine: endPos.line,
+      endCharacter: endPos.character,
+      text: view.state.doc.toString()
+    })
+    if (!refactorPopupEl.classList.contains('open') || res.actions.length === 0) return
+    const combined: RefactorPopupEntry[] = [
+      ...baseEntries,
+      { kind: 'section', label: 'More Refactorings' },
+      ...res.actions.map((act, idx) => ({
+        kind: 'item' as const,
+        numKey: idx + 3 <= 9 ? String(idx + 3) : undefined,
+        label: act.title,
+        action: () => void applyServerRefactorAction(act.id, act.title)
+      }))
+    ]
+    renderRefactorPopup(combined, anchor)
+  } catch {
+    // optional
+  }
+}
+
+async function applyServerRefactorAction(actionId: string, title: string): Promise<void> {
+  try {
+    const res = await orca.plugin.request('lsp.applyRefactorAction', {
+      actionId,
+      currentPath: currentPath ?? undefined
+    })
+    if (!res.ok) {
+      showToast(res.error || `Failed to apply "${title}"`)
+      return
+    }
+    if (res.updatedCurrentText !== undefined) {
+      applyExternalDocumentText(res.updatedCurrentText)
+    }
+    showToast(
+      `Applied "${title}" (${res.totalEdits} ${res.totalEdits === 1 ? 'edit' : 'edits'} in ${res.affectedFiles} ${res.affectedFiles === 1 ? 'file' : 'files'})`,
+      { undoable: res.canUndo }
+    )
+  } catch (err) {
+    showToast(`Refactor failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
+function closeRefactorModal(): void {
+  if (!refactorModalEl.classList.contains('open')) return
+  refactorModalEl.classList.remove('open')
+  modalBodyEl.innerHTML = ''
+  modalFooterEl.innerHTML = ''
+  view?.focus()
+}
+
+function openRefactorModal(title: string): void {
+  closeContextMenu()
+  closeRefactorPopup()
+  modalTitleEl.textContent = title
+  modalBodyEl.innerHTML = ''
+  modalFooterEl.innerHTML = ''
+  refactorModalEl.classList.add('open')
+}
+
+function renderRenamePreviewSection(container: HTMLElement, preview: RefactorPreview): void {
+  container.innerHTML = ''
+  const summary = document.createElement('div')
+  summary.className = 'modal-sub'
+  summary.textContent = `Preview: ${preview.totalEdits} ${preview.totalEdits === 1 ? 'occurrence' : 'occurrences'} across ${preview.affectedFiles} ${preview.affectedFiles === 1 ? 'file' : 'files'}${preview.fileOps.length > 0 ? ` (+ ${preview.fileOps.length} file ${preview.fileOps.length === 1 ? 'rename' : 'operations'})` : ''}`
+  container.appendChild(summary)
+
+  const list = document.createElement('div')
+  list.className = 'modal-list'
+
+  for (const op of preview.fileOps) {
+    const row = document.createElement('div')
+    row.className = 'modal-usage-row'
+    const content = document.createElement('div')
+    content.className = 'modal-usage-content'
+    const loc = document.createElement('div')
+    loc.className = 'modal-usage-loc'
+    loc.textContent =
+      op.kind === 'rename'
+        ? `Rename file: ${op.relativePath} → ${op.newRelativePath}`
+        : `${op.kind.toUpperCase()} file: ${op.relativePath}`
+    content.appendChild(loc)
+    row.appendChild(content)
+    list.appendChild(row)
+  }
+
+  for (const file of preview.files) {
+    for (const occ of file.occurrences) {
+      const row = document.createElement('div')
+      row.className = 'modal-usage-row'
+      row.style.cursor = 'pointer'
+      const content = document.createElement('div')
+      content.className = 'modal-usage-content'
+
+      const loc = document.createElement('div')
+      loc.className = 'modal-usage-loc'
+      loc.textContent = `${file.relativePath}:${occ.line + 1}:${occ.character + 1}`
+
+      const code = document.createElement('div')
+      code.className = 'modal-usage-code'
+      code.textContent = `${occ.before}  →  ${occ.after}`
+
+      content.appendChild(loc)
+      content.appendChild(code)
+      row.appendChild(content)
+      row.addEventListener('click', () => {
+        void navigateToLocation({
+          path: file.path,
+          relativePath: file.relativePath,
+          line: occ.line,
+          character: occ.character,
+          endLine: occ.endLine,
+          endCharacter: occ.endCharacter
+        })
+      })
+      list.appendChild(row)
+    }
+  }
+  container.appendChild(list)
+}
+
+async function runRenameDialog(offset?: number): Promise<void> {
+  if (isEditorReadOnly) {
+    showToast('Cannot rename in a read-only editor')
+    return
+  }
+  if (!view || !(await ensureDocumentResolved({ refreshIndex: true })) || !currentPath) {
+    showToast('File path not resolved in workspace yet')
+    return
+  }
+
+  const targetOffset = offset ?? view.state.selection.main.head
+  const pos = offsetToLspPosition(targetOffset)
+  if (!pos.word) {
+    showToast('Place cursor on a symbol to rename')
+    return
+  }
+
+  const docText = view.state.doc.toString()
+  let initialName = pos.word
+  try {
+    const prep = await orca.plugin.request('lsp.prepareRename', {
+      path: currentPath,
+      line: pos.line,
+      character: pos.character,
+      text: docText
+    })
+    if (!prep.canRename) {
+      showToast(prep.reason || `Cannot rename "${pos.word}"`)
+      return
+    }
+    if (prep.placeholder) {
+      initialName = prep.placeholder
+    }
+  } catch {
+    // Fall back to word under cursor
+  }
+
+  openRefactorModal('Rename')
+
+  const sub = document.createElement('div')
+  sub.className = 'modal-sub'
+  sub.textContent = `Rename '${initialName}' and all related references across the workspace:`
+  modalBodyEl.appendChild(sub)
+
+  const input = document.createElement('input')
+  input.type = 'text'
+  input.className = 'modal-input'
+  input.value = initialName
+  input.spellcheck = false
+  input.autocomplete = 'off'
+  modalBodyEl.appendChild(input)
+
+  const errEl = document.createElement('div')
+  errEl.className = 'modal-error'
+  modalBodyEl.appendChild(errEl)
+
+  const previewContainer = document.createElement('div')
+  previewContainer.style.display = 'flex'
+  previewContainer.style.flexDirection = 'column'
+  previewContainer.style.gap = '6px'
+  modalBodyEl.appendChild(previewContainer)
+
+  const cancelBtn = document.createElement('button')
+  cancelBtn.type = 'button'
+  cancelBtn.className = 'btn'
+  cancelBtn.textContent = 'Cancel'
+  cancelBtn.addEventListener('click', () => closeRefactorModal())
+
+  const previewBtn = document.createElement('button')
+  previewBtn.type = 'button'
+  previewBtn.className = 'btn'
+  previewBtn.textContent = 'Preview'
+
+  const refactorBtn = document.createElement('button')
+  refactorBtn.type = 'button'
+  refactorBtn.className = 'btn btn-primary'
+  refactorBtn.textContent = 'Refactor'
+
+  const validateInput = (): string | null => {
+    const val = input.value.trim()
+    if (!val) return 'New name cannot be empty'
+    if (val === initialName) return 'Enter a different name'
+    if (!/^(`[^`\r\n]+`|[A-Za-z_][A-Za-z0-9_]*)$/.test(val)) {
+      return 'Invalid Kotlin identifier'
+    }
+    return null
+  }
+
+  const syncButtons = () => {
+    const err = validateInput()
+    const unchanged = input.value.trim() === initialName
+    errEl.textContent = unchanged ? '' : err || ''
+    refactorBtn.disabled = Boolean(err)
+    previewBtn.disabled = Boolean(err)
+  }
+
+  const doPreview = async () => {
+    const err = validateInput()
+    if (err) {
+      errEl.textContent = err
+      return
+    }
+    if (!currentPath || !view) return
+    previewBtn.disabled = true
+    previewBtn.textContent = 'Loading…'
+    errEl.textContent = ''
+    try {
+      const res = await orca.plugin.request('lsp.renamePreview', {
+        path: currentPath,
+        line: pos.line,
+        character: pos.character,
+        newName: input.value.trim(),
+        text: view.state.doc.toString()
+      })
+      if (!res.ok || !res.preview) {
+        errEl.textContent = res.error || 'No rename edits available'
+      } else {
+        renderRenamePreviewSection(previewContainer, res.preview)
+      }
+    } catch (e) {
+      errEl.textContent = e instanceof Error ? e.message : String(e)
+    } finally {
+      previewBtn.textContent = 'Preview'
+      syncButtons()
+    }
+  }
+
+  const doApply = async () => {
+    const err = validateInput()
+    if (err) {
+      errEl.textContent = err
+      return
+    }
+    if (!currentPath || !view) return
+    refactorBtn.disabled = true
+    previewBtn.disabled = true
+    refactorBtn.textContent = 'Renaming…'
+    errEl.textContent = ''
+    try {
+      const res = await orca.plugin.request('lsp.renameApply', {
+        path: currentPath,
+        line: pos.line,
+        character: pos.character,
+        newName: input.value.trim(),
+        text: view.state.doc.toString()
+      })
+      if (!res.ok) {
+        errEl.textContent = res.error || 'Rename failed'
+        refactorBtn.textContent = 'Refactor'
+        syncButtons()
+        return
+      }
+      if (res.updatedCurrentText !== undefined) {
+        applyExternalDocumentText(res.updatedCurrentText)
+      }
+      if (res.renamedCurrentTo) {
+        currentPath = res.renamedCurrentTo
+      }
+      closeRefactorModal()
+      showToast(
+        res.description ||
+          `Renamed '${initialName}' → '${input.value.trim()}' (${res.totalEdits} edits in ${res.affectedFiles} files)`,
+        { undoable: res.canUndo }
+      )
+    } catch (e) {
+      errEl.textContent = e instanceof Error ? e.message : String(e)
+      refactorBtn.textContent = 'Refactor'
+      syncButtons()
+    }
+  }
+
+  input.addEventListener('input', syncButtons)
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !refactorBtn.disabled) {
+      e.preventDefault()
+      void doApply()
+    }
+  })
+  previewBtn.addEventListener('click', () => void doPreview())
+  refactorBtn.addEventListener('click', () => void doApply())
+
+  modalFooterEl.appendChild(cancelBtn)
+  modalFooterEl.appendChild(previewBtn)
+  modalFooterEl.appendChild(refactorBtn)
+
+  syncButtons()
+  input.focus()
+  input.select()
+}
+
+async function runSafeDeleteDialog(offset?: number): Promise<void> {
+  if (isEditorReadOnly) {
+    showToast('Cannot delete in a read-only editor')
+    return
+  }
+  if (!view || !(await ensureDocumentResolved({ refreshIndex: true })) || !currentPath) {
+    showToast('File path not resolved in workspace yet')
+    return
+  }
+
+  const targetOffset = offset ?? view.state.selection.main.head
+  const pos = offsetToLspPosition(targetOffset)
+  if (!pos.word) {
+    showToast('Place cursor on a symbol to Safe Delete')
+    return
+  }
+
+  openRefactorModal(`Safe Delete '${pos.word}'`)
+  const loading = document.createElement('div')
+  loading.className = 'modal-sub'
+  loading.textContent = `Searching for usages and callers of '${pos.word}'…`
+  modalBodyEl.appendChild(loading)
+
+  const cancelWhileLoading = document.createElement('button')
+  cancelWhileLoading.type = 'button'
+  cancelWhileLoading.className = 'btn'
+  cancelWhileLoading.textContent = 'Cancel'
+  cancelWhileLoading.addEventListener('click', () => closeRefactorModal())
+  modalFooterEl.appendChild(cancelWhileLoading)
+
+  let plan: SafeDeletePlanResponse
+  try {
+    plan = await orca.plugin.request('lsp.safeDeleteInspect', {
+      path: currentPath,
+      line: pos.line,
+      character: pos.character,
+      symbolLabel: pos.word,
+      text: view.state.doc.toString()
+    })
+  } catch (err) {
+    if (!refactorModalEl.classList.contains('open')) return
+    closeRefactorModal()
+    showToast(`Safe Delete failed: ${err instanceof Error ? err.message : String(err)}`)
+    return
+  }
+
+  if (!refactorModalEl.classList.contains('open')) return
+  modalBodyEl.innerHTML = ''
+  modalFooterEl.innerHTML = ''
+
+  if (!plan.ok || !plan.declaration) {
+    const errDiv = document.createElement('div')
+    errDiv.className = 'modal-error'
+    errDiv.textContent = plan.error || 'Could not resolve declaration for Safe Delete'
+    modalBodyEl.appendChild(errDiv)
+    modalFooterEl.appendChild(cancelWhileLoading)
+    return
+  }
+
+  const symbolName = plan.symbolName || pos.word
+  modalTitleEl.textContent = `Safe Delete '${symbolName}'`
+
+  // Declaration preview box
+  const declBox = document.createElement('div')
+  declBox.className = 'modal-decl-box'
+  const declLoc = document.createElement('div')
+  declLoc.className = 'modal-decl-loc'
+  declLoc.textContent = `Declaration: ${plan.declaration.relativePath}:${plan.declaration.line + 1}`
+  const declCode = document.createElement('div')
+  declCode.className = 'modal-decl-code'
+  declCode.textContent = plan.declaration.preview
+  declBox.appendChild(declLoc)
+  declBox.appendChild(declCode)
+  modalBodyEl.appendChild(declBox)
+
+  const errEl = document.createElement('div')
+  errEl.className = 'modal-error'
+
+  const executeSafeDelete = async (
+    mode: 'declarationOnly' | 'declarationAndUsages',
+    selectedIds?: string[]
+  ) => {
+    if (!currentPath || !view) return
+    try {
+      const res = await orca.plugin.request('lsp.safeDeleteApply', {
+        path: currentPath,
+        line: pos.line,
+        character: pos.character,
+        mode,
+        selectedUsageIds: selectedIds,
+        text: view.state.doc.toString()
+      })
+      if (!res.ok) {
+        errEl.textContent = res.error || 'Safe Delete failed'
+        return
+      }
+      if (res.updatedCurrentText !== undefined) {
+        applyExternalDocumentText(res.updatedCurrentText)
+      }
+      closeRefactorModal()
+      showToast(
+        res.description ||
+          `Deleted '${symbolName}' (${res.totalEdits} ${res.totalEdits === 1 ? 'edit' : 'edits'} in ${res.affectedFiles} ${res.affectedFiles === 1 ? 'file' : 'files'})`,
+        { undoable: res.canUndo }
+      )
+    } catch (e) {
+      errEl.textContent = e instanceof Error ? e.message : String(e)
+    }
+  }
+
+  const cancelBtn = document.createElement('button')
+  cancelBtn.type = 'button'
+  cancelBtn.className = 'btn'
+  cancelBtn.textContent = 'Cancel'
+  cancelBtn.addEventListener('click', () => closeRefactorModal())
+
+  if (plan.usages.length === 0) {
+    const banner = document.createElement('div')
+    banner.className = 'modal-banner safe'
+    banner.textContent = plan.indexing
+      ? 'No usages found so far (note: Kotlin LSP is still indexing).'
+      : 'No usages or callers found across the workspace — safe to delete.'
+    modalBodyEl.appendChild(banner)
+    modalBodyEl.appendChild(errEl)
+
+    const deleteBtn = document.createElement('button')
+    deleteBtn.type = 'button'
+    deleteBtn.className = 'btn btn-danger'
+    deleteBtn.textContent = 'Delete'
+    deleteBtn.addEventListener('click', () => {
+      deleteBtn.disabled = true
+      deleteBtn.textContent = 'Deleting…'
+      void executeSafeDelete('declarationOnly')
+    })
+
+    modalFooterEl.appendChild(cancelBtn)
+    modalFooterEl.appendChild(deleteBtn)
+    deleteBtn.focus()
+    return
+  }
+
+  // Usages found: show IntelliJ-style warning + selectable usage/caller list
+  const fileCount = new Set(plan.usages.map((u) => u.path)).size
+  const banner = document.createElement('div')
+  banner.className = 'modal-banner warn'
+  banner.textContent = `Found ${plan.usages.length} ${plan.usages.length === 1 ? 'usage' : 'usages'} across ${fileCount} ${fileCount === 1 ? 'file' : 'files'}. Review below to delete declaration and callers/usages, or view them first.`
+  modalBodyEl.appendChild(banner)
+
+  const selectedIds = new Set<string>(
+    plan.usages.filter((u) => u.safeToAutoDelete).map((u) => u.id)
+  )
+  // If all usages are expressions (none marked safeToAutoDelete), pre-check all so the user can delete them in 1 click if desired
+  if (selectedIds.size === 0) {
+    for (const u of plan.usages) selectedIds.add(u.id)
+  }
+
+  const toolbar = document.createElement('div')
+  toolbar.className = 'modal-toolbar'
+  const selSummary = document.createElement('span')
+  const toolbarLinks = document.createElement('div')
+  toolbarLinks.className = 'modal-toolbar-links'
+
+  const selectAllLink = document.createElement('button')
+  selectAllLink.type = 'button'
+  selectAllLink.className = 'link-btn'
+  selectAllLink.textContent = 'Select all'
+
+  const selectSafeLink = document.createElement('button')
+  selectSafeLink.type = 'button'
+  selectSafeLink.className = 'link-btn'
+  selectSafeLink.textContent = 'Calls & imports only'
+
+  const clearSelLink = document.createElement('button')
+  clearSelLink.type = 'button'
+  clearSelLink.className = 'link-btn'
+  clearSelLink.textContent = 'None'
+
+  toolbarLinks.appendChild(selectAllLink)
+  toolbarLinks.appendChild(selectSafeLink)
+  toolbarLinks.appendChild(clearSelLink)
+  toolbar.appendChild(selSummary)
+  toolbar.appendChild(toolbarLinks)
+  modalBodyEl.appendChild(toolbar)
+
+  const listEl = document.createElement('div')
+  listEl.className = 'modal-list'
+  const checkboxes = new Map<string, HTMLInputElement>()
+
+  const deleteAllBtn = document.createElement('button')
+  deleteAllBtn.type = 'button'
+  deleteAllBtn.className = 'btn btn-danger'
+
+  const updateSelectionUi = () => {
+    selSummary.textContent = `${selectedIds.size} of ${plan.usages.length} usages selected`
+    deleteAllBtn.textContent =
+      selectedIds.size > 0
+        ? `Delete Declaration & ${selectedIds.size} ${selectedIds.size === 1 ? 'Usage' : 'Usages'}`
+        : 'Delete Declaration Only'
+  }
+
+  for (const usage of plan.usages) {
+    const row = document.createElement('label')
+    row.className = 'modal-usage-row'
+
+    const cb = document.createElement('input')
+    cb.type = 'checkbox'
+    cb.checked = selectedIds.has(usage.id)
+    cb.addEventListener('change', () => {
+      if (cb.checked) selectedIds.add(usage.id)
+      else selectedIds.delete(usage.id)
+      updateSelectionUi()
+    })
+    checkboxes.set(usage.id, cb)
+
+    const content = document.createElement('div')
+    content.className = 'modal-usage-content'
+
+    const head = document.createElement('div')
+    head.className = 'modal-usage-head'
+    const locSpan = document.createElement('span')
+    locSpan.className = 'modal-usage-loc'
+    locSpan.textContent = `${usage.relativePath}:${usage.line + 1}`
+
+    const badge = document.createElement('span')
+    badge.className = `usage-badge ${usage.kind}`
+    badge.textContent =
+      usage.kind === 'import' ? 'import' : usage.kind === 'statement' ? 'call' : 'expr (review)'
+
+    head.appendChild(locSpan)
+    head.appendChild(badge)
+
+    const code = document.createElement('div')
+    code.className = 'modal-usage-code'
+    code.textContent = usage.preview
+
+    content.appendChild(head)
+    content.appendChild(code)
+    row.appendChild(cb)
+    row.appendChild(content)
+    listEl.appendChild(row)
+  }
+
+  selectAllLink.addEventListener('click', () => {
+    for (const u of plan.usages) {
+      selectedIds.add(u.id)
+      const cb = checkboxes.get(u.id)
+      if (cb) cb.checked = true
+    }
+    updateSelectionUi()
+  })
+  selectSafeLink.addEventListener('click', () => {
+    selectedIds.clear()
+    for (const u of plan.usages) {
+      if (u.safeToAutoDelete) selectedIds.add(u.id)
+      const cb = checkboxes.get(u.id)
+      if (cb) cb.checked = u.safeToAutoDelete
+    }
+    updateSelectionUi()
+  })
+  clearSelLink.addEventListener('click', () => {
+    selectedIds.clear()
+    for (const cb of checkboxes.values()) cb.checked = false
+    updateSelectionUi()
+  })
+
+  modalBodyEl.appendChild(listEl)
+  modalBodyEl.appendChild(errEl)
+
+  const viewUsagesBtn = document.createElement('button')
+  viewUsagesBtn.type = 'button'
+  viewUsagesBtn.className = 'btn'
+  viewUsagesBtn.textContent = 'View Usages'
+  viewUsagesBtn.addEventListener('click', () => {
+    const locs: LocationItem[] = plan.usages.map((u) => ({
+      path: u.path,
+      relativePath: u.relativePath,
+      line: u.line,
+      character: u.character,
+      endLine: u.line,
+      endCharacter: u.character,
+      preview: u.preview
+    }))
+    closeRefactorModal()
+    mergeTabResult(pos, 'references', locs, symbolName)
+    openPeekTab('references', locs)
+  })
+
+  const deleteDeclOnlyBtn = document.createElement('button')
+  deleteDeclOnlyBtn.type = 'button'
+  deleteDeclOnlyBtn.className = 'btn'
+  deleteDeclOnlyBtn.textContent = 'Delete Anyway'
+  deleteDeclOnlyBtn.title = 'Delete declaration only (leave usages)'
+  deleteDeclOnlyBtn.addEventListener('click', () => {
+    deleteDeclOnlyBtn.disabled = true
+    deleteAllBtn.disabled = true
+    void executeSafeDelete('declarationOnly')
+  })
+
+  deleteAllBtn.addEventListener('click', () => {
+    deleteDeclOnlyBtn.disabled = true
+    deleteAllBtn.disabled = true
+    deleteAllBtn.textContent = 'Deleting…'
+    if (selectedIds.size === 0) {
+      void executeSafeDelete('declarationOnly')
+    } else {
+      void executeSafeDelete('declarationAndUsages', [...selectedIds])
+    }
+  })
+
+  updateSelectionUi()
+  modalFooterEl.appendChild(cancelBtn)
+  modalFooterEl.appendChild(viewUsagesBtn)
+  modalFooterEl.appendChild(deleteDeclOnlyBtn)
+  modalFooterEl.appendChild(deleteAllBtn)
+  deleteAllBtn.focus()
+}
+
 type ContextMenuEntry =
   | { kind: 'separator' }
   | {
@@ -1024,6 +1874,28 @@ function openContextMenu(clientX: number, clientY: number, offset: number | null
       shortcut: isMac ? '⌃⌥H' : 'Ctrl+Alt+H',
       disabled: !hasSymbol,
       action: () => void runCallHierarchy(targetOffset)
+    },
+    { kind: 'separator' },
+    {
+      kind: 'item',
+      label: 'Refactor This…',
+      shortcut: isMac ? '⌃T' : 'Ctrl+Alt+Shift+T',
+      disabled: isEditorReadOnly,
+      action: () => void openRefactorThisPopup(targetOffset, { x: clientX, y: clientY })
+    },
+    {
+      kind: 'item',
+      label: 'Refactor: Rename…',
+      shortcut: isMac ? '⇧F6' : 'Shift+F6',
+      disabled: !hasSymbol || isEditorReadOnly,
+      action: () => void runRenameDialog(targetOffset)
+    },
+    {
+      kind: 'item',
+      label: 'Refactor: Safe Delete…',
+      shortcut: isMac ? '⌥⌫' : 'Alt+Del',
+      disabled: !hasSymbol || isEditorReadOnly,
+      action: () => void runSafeDeleteDialog(targetOffset)
     },
     { kind: 'separator' },
     {
@@ -1197,7 +2069,13 @@ async function bootstrap(): Promise<void> {
         { key: 'Mod-[', run: () => { void runNavigateBack(); return true } },
         { key: 'Mod-]', run: () => { void runNavigateForward(); return true } },
         { key: 'Mod-Alt-ArrowLeft', run: () => { void runNavigateBack(); return true } },
-        { key: 'Mod-Alt-ArrowRight', run: () => { void runNavigateForward(); return true } }
+        { key: 'Mod-Alt-ArrowRight', run: () => { void runNavigateForward(); return true } },
+        { key: 'Ctrl-t', run: () => { void openRefactorThisPopup(); return true } },
+        { key: 'Ctrl-Alt-Shift-t', run: () => { void openRefactorThisPopup(); return true } },
+        { key: 'Shift-F6', run: () => { void runRenameDialog(); return true } },
+        { key: 'F2', run: () => { void runRenameDialog(); return true } },
+        { key: 'Alt-Delete', run: () => { void runSafeDeleteDialog(); return true } },
+        { key: 'Alt-Backspace', run: () => { void runSafeDeleteDialog(); return true } }
       ]),
       EditorView.updateListener.of((update: any) => {
         if (update.docChanged && !suppressEditorChange) {
@@ -1280,6 +2158,45 @@ async function bootstrap(): Promise<void> {
 
   // Cursor pointer & IntelliJ-style blue underline feedback when holding Cmd / Ctrl
   window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && refactorModalEl.classList.contains('open')) {
+      e.preventDefault()
+      closeRefactorModal()
+      return
+    }
+    if (refactorPopupEl.classList.contains('open')) {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        closeRefactorPopup()
+        view?.focus()
+        return
+      }
+      if (e.key === 'ArrowDown') {
+        e.preventDefault()
+        updateRefactorPopupSelection(refactorPopupSelectedIdx + 1)
+        return
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault()
+        updateRefactorPopupSelection(refactorPopupSelectedIdx - 1)
+        return
+      }
+      if (e.key === 'Enter' && refactorPopupItems[refactorPopupSelectedIdx]) {
+        e.preventDefault()
+        const act = refactorPopupItems[refactorPopupSelectedIdx].action
+        closeRefactorPopup()
+        act()
+        return
+      }
+      if (/^[1-9]$/.test(e.key) && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        const match = refactorPopupItems.find((it) => it.numKey === e.key)
+        if (match) {
+          e.preventDefault()
+          closeRefactorPopup()
+          match.action()
+          return
+        }
+      }
+    }
     if (e.key === 'Escape' && contextMenuEl.classList.contains('open')) {
       e.preventDefault()
       closeContextMenu()
@@ -1318,15 +2235,35 @@ async function bootstrap(): Promise<void> {
     if (contextMenuEl.classList.contains('open') && !contextMenuEl.contains(e.target as Node)) {
       closeContextMenu()
     }
+    if (refactorPopupEl.classList.contains('open') && !refactorPopupEl.contains(e.target as Node)) {
+      closeRefactorPopup()
+    }
   })
-  window.addEventListener('resize', () => closeContextMenu())
-  view.scrollDOM.addEventListener('scroll', () => closeContextMenu(), { passive: true })
+  refactorModalEl.addEventListener('mousedown', (e) => {
+    if (e.target === refactorModalEl) {
+      closeRefactorModal()
+    }
+  })
+  modalCloseBtn.addEventListener('click', () => closeRefactorModal())
+  window.addEventListener('resize', () => {
+    closeContextMenu()
+    closeRefactorPopup()
+  })
+  view.scrollDOM.addEventListener(
+    'scroll',
+    () => {
+      closeContextMenu()
+      closeRefactorPopup()
+    },
+    { passive: true }
+  )
   window.addEventListener('blur', () => {
     cmdKeyHeld = false
     lastMouseCoords = null
     view?.dom?.classList.remove('cmd-held')
     clearCmdHoverLink()
     closeContextMenu()
+    closeRefactorPopup()
   })
 
   // External file changes (e.g. an AI agent edited this file)
@@ -1345,7 +2282,11 @@ async function bootstrap(): Promise<void> {
     }
   })
 
-  // Topbar Back / Forward navigation buttons
+  // Topbar Refactor & Back / Forward navigation buttons
+  btnRefactor.addEventListener('click', () => {
+    const rect = btnRefactor.getBoundingClientRect()
+    void openRefactorThisPopup(undefined, { x: rect.left, y: rect.bottom + 6 })
+  })
   btnNavBack.addEventListener('click', () => void runNavigateBack())
   btnNavForward.addEventListener('click', () => void runNavigateForward())
 
@@ -1362,6 +2303,19 @@ async function bootstrap(): Promise<void> {
   orca.plugin.on('lsp.diagnosticsUpdated', (payload) => {
     if (currentPath && payload.path === currentPath) {
       applyDiagnostics(payload.diagnostics)
+    }
+  })
+  orca.plugin.on('lsp.filesUpdated', (payload: FilesUpdatedEvent) => {
+    if (!currentPath) return
+    for (const file of payload.files) {
+      if (file.path === currentPath) {
+        if (file.renamedTo) {
+          currentPath = file.renamedTo
+        }
+        if (file.text !== undefined) {
+          applyExternalDocumentText(file.text)
+        }
+      }
     }
   })
   orca.plugin.on('lsp.navigate', (nav: PendingNavigation) => {
