@@ -1,6 +1,8 @@
 {
   "manifestVersion": 2,
   "id": "kotlin-lsp",
+  "license": "MIT",
+  "repository": "https://github.com/AgiMaulana/orca-kotlin-lsp",
   "name": "Kotlin LSP",
   "version": "0.1.0",
   "description": "JetBrains Kotlin LSP for Orca: Cmd+Click go-to-definition, find usages, call hierarchy, hover types, diagnostics, and a shared MCP server for agents.",

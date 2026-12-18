@@ -1,0 +1,80 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.release.tag_name || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
+    steps:
+      - name: Checkout tagged source and history
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          url="https://github.com/${GITHUB_REPOSITORY}.git"
+          remote_tag=$(git -c credential.helper= -c 'credential.helper=!gh auth git-credential' ls-remote "$url" "refs/tags/$RELEASE_TAG" | cut -f1)
+          case ${#remote_tag} in
+            40) format=sha1 ;;
+            64) format=sha256 ;;
+            *) echo "Cannot determine repository object format" >&2; exit 1 ;;
+          esac
+          git init --object-format="$format" .
+          git remote add origin "$url"
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch --force --tags origin '+refs/heads/*:refs/remotes/origin/*'
+          git checkout --detach "refs/tags/$RELEASE_TAG"
+
+      - name: Prepare git-cliff history
+        run: |
+          set -euo pipefail
+          # git-cliff's Git library cannot read SHA-256 repositories yet.
+          git update-ref refs/heads/release HEAD
+          git init --quiet --object-format=sha1 --initial-branch=release "$RUNNER_TEMP/cliff-repo"
+          git fast-export refs/heads/release --tags | git -C "$RUNNER_TEMP/cliff-repo" fast-import --quiet
+          git -C "$RUNNER_TEMP/cliff-repo" checkout --quiet release
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Validate plugin and tag
+        run: node scripts/validate-release.mjs "$RELEASE_TAG"
+
+      - name: Generate release notes
+        uses: orhun/git-cliff-action@v4
+        with:
+          version: v2.14.2
+          config: ${{ github.workspace }}/cliff.toml
+          args: --workdir ${{ runner.temp }}/cliff-repo --current --strip header --output ${{ github.workspace }}/release-notes.md
+
+      - name: Generate full changelog
+        uses: orhun/git-cliff-action@v4
+        with:
+          version: v2.14.2
+          config: ${{ github.workspace }}/cliff.toml
+          args: --workdir ${{ runner.temp }}/cliff-repo --use-branch-tags --output ${{ github.workspace }}/CHANGELOG.md
+
+      - name: Publish or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" --notes-file release-notes.md
+          else
+            gh release create "$RELEASE_TAG" --verify-tag --title "$RELEASE_TAG" --notes-file release-notes.md
+          fi
+          gh release upload "$RELEASE_TAG" CHANGELOG.md --clobber
