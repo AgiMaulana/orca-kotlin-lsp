@@ -85,5 +85,17 @@ test('worker reports idle status and returns empty diagnostics when no session s
   const diags = await worker.request('lsp.diagnostics')
   assert.deepEqual(diags.files, [])
 
+  const inspected = await worker.request('lsp.inspectSymbol', {
+    path: '/tmp/demo-app/Main.kt',
+    line: 0,
+    character: 0
+  })
+  assert.equal(inspected.ready, false)
+  assert.equal(inspected.indexing, true)
+  assert.deepEqual(inspected.definitions, [])
+  assert.deepEqual(inspected.references, [])
+  assert.deepEqual(inspected.callers, [])
+  assert.deepEqual(inspected.implementations, [])
+
   await worker.deactivate()
 })

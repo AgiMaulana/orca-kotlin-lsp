@@ -104,6 +104,67 @@
         opacity: 0.45;
         cursor: default;
       }
+      .pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        border-radius: 999px;
+        padding: 3px 9px;
+        transition: opacity 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+      }
+      .pill-count {
+        font-family: var(--orca-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+        font-size: 10.5px;
+        line-height: 1;
+        padding: 2px 5px;
+        border-radius: 999px;
+        background: rgba(128, 128, 128, 0.16);
+        color: var(--orca-muted-foreground, #a1a1aa);
+        min-width: 18px;
+        text-align: center;
+      }
+      .pill.has-results .pill-count {
+        background: rgba(59, 130, 246, 0.22);
+        color: #60a5fa;
+        font-weight: 600;
+      }
+      :root.light .pill.has-results .pill-count {
+        background: rgba(37, 99, 235, 0.14);
+        color: #1d4ed8;
+      }
+      .pill.empty {
+        opacity: 0.52;
+      }
+      .pill.empty:hover {
+        opacity: 0.85;
+      }
+      .pill.loading .pill-count {
+        opacity: 0.6;
+      }
+      .pill.active {
+        opacity: 1;
+        border-color: #3b82f6;
+        background: rgba(59, 130, 246, 0.18);
+        color: var(--orca-foreground, #fff);
+      }
+      .pill.active .pill-count {
+        background: #2563eb;
+        color: #ffffff;
+        font-weight: 600;
+      }
+      .icon-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 24px;
+        height: 24px;
+        padding: 0;
+        border-radius: 6px;
+        color: var(--orca-muted-foreground, #a1a1aa);
+      }
+      .icon-btn:hover {
+        color: var(--orca-foreground, #fff);
+      }
       .editor-host {
         flex: 1;
         min-height: 0;
@@ -144,6 +205,17 @@
       .cm-editor.cmd-held .cm-content {
         cursor: pointer;
       }
+      .cm-cmd-hover-link,
+      .cm-cmd-hover-link * {
+        color: #58a6ff !important;
+        text-decoration: underline;
+        text-underline-offset: 2px;
+        cursor: pointer;
+      }
+      :root.light .cm-cmd-hover-link,
+      :root.light .cm-cmd-hover-link * {
+        color: #0969da !important;
+      }
       .cm-jump-highlight {
         background: rgba(59, 130, 246, 0.25);
         border-radius: 2px;
@@ -175,30 +247,66 @@
         overflow: auto;
       }
       .peek-drawer {
-        display: none;
+        display: flex;
         flex-direction: column;
         border-top: 1px solid var(--orca-border, rgba(255, 255, 255, 0.12));
         background: var(--orca-card, #18181b);
-        max-height: 38%;
-        min-height: 120px;
         flex-shrink: 0;
       }
       .peek-drawer.open {
-        display: flex;
+        max-height: 38%;
+        min-height: 152px;
       }
       .peek-header {
         display: flex;
         align-items: center;
         justify-content: space-between;
+        gap: 8px;
         padding: 5px 10px;
-        border-bottom: 1px solid var(--orca-border, rgba(255, 255, 255, 0.08));
         font-size: 12px;
         font-weight: 500;
+        min-height: 34px;
+      }
+      .peek-drawer.open .peek-header {
+        border-bottom: 1px solid var(--orca-border, rgba(255, 255, 255, 0.08));
+      }
+      .peek-tabs {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+        overflow-x: auto;
+      }
+      .peek-meta {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+        flex-shrink: 0;
+      }
+      .peek-symbol {
+        font-family: var(--orca-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+        font-size: 11.5px;
+        color: var(--orca-muted-foreground, #a1a1aa);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        max-width: 220px;
+      }
+      .peek-close {
+        display: none;
+      }
+      .peek-drawer.open .peek-close {
+        display: inline-flex;
       }
       .peek-list {
+        display: none;
         overflow: auto;
         padding: 4px;
         flex: 1;
+      }
+      .peek-drawer.open .peek-list {
+        display: block;
       }
       .peek-item {
         display: flex;
@@ -256,12 +364,6 @@
           <span id="status-dot" class="status-dot" title="Kotlin LSP status"></span>
           <span id="file-path" class="file-path">Resolving Kotlin file…</span>
         </div>
-        <div class="actions">
-          <button id="btn-def" class="btn" title="Go to Definition (Cmd+Click or F12)">Definition</button>
-          <button id="btn-refs" class="btn" title="Find Usages (Shift+F12 / Alt+F7)">Usages</button>
-          <button id="btn-calls" class="btn" title="Incoming Callers (Ctrl+Alt+H)">Callers</button>
-          <button id="btn-impl" class="btn" title="Go to Implementations (Cmd+Alt+B)">Impl</button>
-        </div>
       </div>
 
       <div id="editor" class="editor-host">
@@ -270,8 +372,37 @@
 
       <div id="peek" class="peek-drawer">
         <div class="peek-header">
-          <span id="peek-title">References</span>
-          <button id="peek-close" class="btn">Close</button>
+          <div class="peek-tabs" role="tablist" aria-label="Kotlin symbol results">
+            <button id="btn-def" class="btn pill" role="tab" aria-selected="false" title="Go to Definition (Cmd+Click or F12)">
+              <span>Definition</span>
+              <span id="count-def" class="pill-count">—</span>
+            </button>
+            <button id="btn-refs" class="btn pill" role="tab" aria-selected="false" title="Find Usages (Shift+F12 / Alt+F7)">
+              <span>Usages</span>
+              <span id="count-refs" class="pill-count">—</span>
+            </button>
+            <button id="btn-calls" class="btn pill" role="tab" aria-selected="false" title="Incoming Callers (Ctrl+Alt+H)">
+              <span>Callers</span>
+              <span id="count-calls" class="pill-count">—</span>
+            </button>
+            <button id="btn-impl" class="btn pill" role="tab" aria-selected="false" title="Go to Implementations (Cmd+Alt+B)">
+              <span>Impl</span>
+              <span id="count-impl" class="pill-count">—</span>
+            </button>
+          </div>
+          <div class="peek-meta">
+            <span id="peek-symbol" class="peek-symbol"></span>
+            <button
+              id="peek-close"
+              class="btn icon-btn peek-close"
+              aria-label="Close results"
+              title="Close results"
+            >
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                <path d="M4 4l8 8M12 4l-8 8" />
+              </svg>
+            </button>
+          </div>
         </div>
         <div id="peek-list" class="peek-list"></div>
       </div>

@@ -600,6 +600,56 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   )
 
+  orca.panels.handle('lsp.inspectSymbol', async ({ path: filePath, line, character, text }) => {
+    const ws = currentWorkspace
+    const existing = ws ? sessions.get(ws.root) : undefined
+    if (!existing || !existing.client.isConnected()) {
+      return {
+        ready: false,
+        indexing: true,
+        definitions: [],
+        references: [],
+        callers: [],
+        implementations: []
+      }
+    }
+
+    if (text !== undefined) {
+      await existing.client.ensureOpen(filePath, text).catch(() => {})
+    }
+
+    const [defRes, refRes, callRes, implRes] = await Promise.allSettled([
+      existing.client.definition(filePath, line, character),
+      existing.client.references(filePath, line, character, false),
+      existing.client.callHierarchy(filePath, line, character, 'incoming'),
+      existing.client.implementation(filePath, line, character)
+    ])
+
+    const definitions = defRes.status === 'fulfilled' ? defRes.value : []
+    const references = refRes.status === 'fulfilled' ? refRes.value : []
+    const callData = callRes.status === 'fulfilled' ? callRes.value : { item: null, calls: [] }
+    const callers = callData.calls.map((c) => ({
+      path: c.path,
+      relativePath: c.relativePath,
+      line: c.callSites[0]?.line ?? c.line,
+      character: c.callSites[0]?.character ?? c.character,
+      endLine: c.callSites[0]?.line ?? c.line,
+      endCharacter: c.callSites[0]?.character ?? c.character,
+      preview: c.callSites[0]?.preview || `${c.name}${c.detail ? ` — ${c.detail}` : ''}`
+    }))
+    const implementations = implRes.status === 'fulfilled' ? implRes.value : []
+
+    return {
+      ready: true,
+      indexing: existing.client.getState().state === 'indexing',
+      definitions,
+      references,
+      callers,
+      implementations,
+      callersSymbol: callData.item?.name
+    }
+  })
+
   orca.panels.handle('lsp.hover', async ({ path: filePath, line, character, text }) => {
     const ws = currentWorkspace
     const existing = ws ? sessions.get(ws.root) : undefined

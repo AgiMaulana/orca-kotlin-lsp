@@ -83,6 +83,16 @@ export interface PendingNavigation {
   nonce: number
 }
 
+export interface SymbolInspectResult {
+  ready: boolean
+  indexing: boolean
+  definitions: LocationItem[]
+  references: LocationItem[]
+  callers: LocationItem[]
+  implementations: LocationItem[]
+  callersSymbol?: string
+}
+
 declare module 'orca' {
   interface PluginRequests {
     'lsp.status': {
@@ -138,6 +148,15 @@ declare module 'orca' {
         text?: string
       }
       output: { item: CallHierarchyNode | null; calls: CallHierarchyNode[]; indexing: boolean }
+    }
+    'lsp.inspectSymbol': {
+      input: {
+        path: string
+        line: number
+        character: number
+        text?: string
+      }
+      output: SymbolInspectResult
     }
     'lsp.hover': {
       input: { path: string; line: number; character: number; text?: string }
