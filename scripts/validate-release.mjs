@@ -11,6 +11,9 @@ if (process.argv[2]) {
 
 const entryFiles = [
   manifest.main,
+  ...(manifest.icon ? [manifest.icon] : []),
+  ...(manifest.cover?.path ? [manifest.cover.path] : []),
+  ...(manifest.screenshots ?? []).map(shot => shot.path),
   ...(manifest.contributes?.panels ?? []).map(panel => panel.entry),
   ...(manifest.contributes?.customEditors ?? []).map(editor => editor.entry),
   ...(manifest.contributes?.mcpServers ?? []).flatMap(server =>

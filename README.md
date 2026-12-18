@@ -1,5 +1,7 @@
 # Kotlin LSP for Orca
 
+![Kotlin LSP for Orca](media/cover.png)
+
 Built to help Android developers moving from Android Studio to [Orca](https://orca.dev) enjoy a **seamless, intuitive, and familiar** experience—bringing Android Studio-style Kotlin navigation, shortcuts, and diagnostics into Orca with zero friction.
 
 Powered by JetBrains Kotlin Language Server (`kotlin-lsp`), this plugin combines:

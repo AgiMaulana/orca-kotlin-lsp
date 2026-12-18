@@ -1,11 +1,41 @@
 {
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
   "manifestVersion": 2,
   "id": "kotlin-lsp",
+  "name": "Kotlin LSP",
+  "version": "0.1.1",
+  "description": "JetBrains Kotlin LSP for Orca: Cmd+Click go-to-definition, find usages, call hierarchy, refactoring, hover types, diagnostics, and a shared MCP server for agents.",
+  "author": {
+    "name": "AgiMaulana",
+    "url": "https://github.com/AgiMaulana"
+  },
   "license": "MIT",
   "repository": "https://github.com/AgiMaulana/orca-kotlin-lsp",
-  "name": "Kotlin LSP",
-  "version": "0.1.0",
-  "description": "JetBrains Kotlin LSP for Orca: Cmd+Click go-to-definition, find usages, call hierarchy, hover types, diagnostics, and a shared MCP server for agents.",
+  "icon": "media/icon.png",
+  "cover": {
+    "path": "media/cover.png",
+    "alt": "Kotlin LSP in Orca showing the custom Kotlin editor with Cmd+Click hover documentation, live diagnostics, symbol pills, and the Find Usages sidebar panel."
+  },
+  "screenshots": [
+    {
+      "path": "media/screenshot-navigation.png",
+      "alt": "Smart Cmd+Click navigation with an inline Usages peek drawer across workspace files and an Incoming Call Hierarchy sidebar.",
+      "caption": "Smart Cmd+Click navigation, inline Usages peek, and Call Hierarchy",
+      "theme": "dark"
+    },
+    {
+      "path": "media/screenshot-refactor.png",
+      "alt": "Android Studio-style Refactor This menu, multi-file Rename preview dialog, and Safe Delete semantic usage classification.",
+      "caption": "Refactor This (Ctrl+T), Rename (Shift+F6), and Safe Delete",
+      "theme": "dark"
+    },
+    {
+      "path": "media/screenshot-mcp.png",
+      "alt": "Shared warm kotlin-lsp multi-client daemon powering nine bundled MCP tools for Orca agents alongside Workspace Symbol search and live compiler diagnostics.",
+      "caption": "Workspace Symbol search, Diagnostics, and 9 bundled MCP tools",
+      "theme": "dark"
+    }
+  ],
   "engines": {
     "orca": ">=1.4.300"
   },
