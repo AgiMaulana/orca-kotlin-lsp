@@ -61,10 +61,78 @@ async function resolveFocusedWorkspace(orca: OrcaWorkerApi): Promise<ActiveWorks
   }
 }
 
-function broadcastStatus(orca: OrcaWorkerApi, next: LspStatusSnapshot): void {
-  currentStatus = next
+const STATUS_THROTTLE_MS = 500
+const DIAGNOSTICS_FLUSH_MS = 400
+const MAX_DIAGNOSTIC_POSTS_PER_FLUSH = 15
+
+let lastStatusPostAt = 0
+let lastPostedState: LspStatusSnapshot['state'] | null = null
+let pendingStatusTimer: NodeJS.Timeout | null = null
+let pendingStatusPayload: LspStatusSnapshot | null = null
+
+const pendingDiagnostics = new Map<
+  string,
+  { path: string; relativePath: string; diagnostics: DiagnosticItem[] }
+>()
+let diagnosticsFlushTimer: NodeJS.Timeout | null = null
+
+function flushStatus(orca: OrcaWorkerApi, next: LspStatusSnapshot): void {
+  lastStatusPostAt = Date.now()
+  lastPostedState = next.state
+  pendingStatusPayload = null
   orca.panels.post('lsp.statusChanged', next)
   void updateStatusBar(orca, next)
+}
+
+function broadcastStatus(orca: OrcaWorkerApi, next: LspStatusSnapshot): void {
+  currentStatus = next
+  const stateChanged = lastPostedState !== next.state
+  const elapsed = Date.now() - lastStatusPostAt
+
+  // Always emit real state transitions (idle/starting/indexing/ready/error) immediately;
+  // throttle intra-state progress text updates to stay well under Orca's 200 posts / 10s limit.
+  if (stateChanged || elapsed >= STATUS_THROTTLE_MS) {
+    if (pendingStatusTimer) {
+      clearTimeout(pendingStatusTimer)
+      pendingStatusTimer = null
+    }
+    flushStatus(orca, next)
+    return
+  }
+
+  pendingStatusPayload = next
+  if (!pendingStatusTimer) {
+    pendingStatusTimer = setTimeout(() => {
+      pendingStatusTimer = null
+      if (pendingStatusPayload) {
+        flushStatus(orca, pendingStatusPayload)
+      }
+    }, STATUS_THROTTLE_MS - elapsed)
+  }
+}
+
+function scheduleDiagnosticsPost(
+  orca: OrcaWorkerApi,
+  payload: { path: string; relativePath: string; diagnostics: DiagnosticItem[] }
+): void {
+  pendingDiagnostics.set(payload.path, payload)
+  if (diagnosticsFlushTimer) return
+
+  diagnosticsFlushTimer = setTimeout(() => {
+    diagnosticsFlushTimer = null
+    let sent = 0
+    for (const [key, item] of pendingDiagnostics.entries()) {
+      pendingDiagnostics.delete(key)
+      orca.panels.post('lsp.diagnosticsUpdated', item)
+      sent++
+      if (sent >= MAX_DIAGNOSTIC_POSTS_PER_FLUSH) break
+    }
+    if (pendingDiagnostics.size > 0) {
+      // Drain remaining coalesced updates in the next window without hitting rate limits
+      const nextEntry = pendingDiagnostics.values().next().value
+      if (nextEntry) scheduleDiagnosticsPost(orca, nextEntry)
+    }
+  }, DIAGNOSTICS_FLUSH_MS)
 }
 
 async function updateStatusBar(orca: OrcaWorkerApi, status: LspStatusSnapshot): Promise<void> {
@@ -204,7 +272,7 @@ async function ensureSession(
         },
         onDiagnostics: (filePath, diagnostics) => {
           const rel = path.relative(workspace.root, filePath)
-          orca.panels.post('lsp.diagnosticsUpdated', {
+          scheduleDiagnosticsPost(orca, {
             path: filePath,
             relativePath: rel && !rel.startsWith('..') ? rel : filePath,
             diagnostics: diagnostics.map((d) => ({
@@ -221,6 +289,18 @@ async function ensureSession(
         onLog: (line) => orca.log(line),
         onClose: () => {
           sessions.delete(workspace.root)
+          if (currentWorkspace?.root === workspace.root && currentStatus.state !== 'error') {
+            broadcastStatus(orca, {
+              workspaceId: workspace.id,
+              workspaceName: workspace.name,
+              workspaceRoot: workspace.root,
+              state: 'idle',
+              detail: 'Disconnected — open a .kt file or press Start to reconnect',
+              port: null,
+              pid: null,
+              buildVersion: null
+            })
+          }
         }
       })
 
@@ -581,6 +661,15 @@ export default function activate(orca: OrcaWorkerApi): void {
 }
 
 export async function deactivate(): Promise<void> {
+  if (pendingStatusTimer) {
+    clearTimeout(pendingStatusTimer)
+    pendingStatusTimer = null
+  }
+  if (diagnosticsFlushTimer) {
+    clearTimeout(diagnosticsFlushTimer)
+    diagnosticsFlushTimer = null
+  }
+  pendingDiagnostics.clear()
   // Disconnect LSP clients cleanly, leaving the shared --multi-client daemon warm for MCP agents
   for (const [, session] of sessions) {
     await session.client.disconnect().catch(() => {})

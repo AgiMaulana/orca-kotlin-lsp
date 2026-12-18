@@ -120,6 +120,16 @@ async function refreshDiagnostics(): Promise<void> {
   }
 }
 
+let diagRefreshTimer: ReturnType<typeof setTimeout> | null = null
+
+function scheduleDiagnosticsRefresh(): void {
+  if (diagRefreshTimer) return
+  diagRefreshTimer = setTimeout(() => {
+    diagRefreshTimer = null
+    void refreshDiagnostics()
+  }, 500)
+}
+
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(
     plugin.on('lsp.statusChanged', (next) => set(statusAtom, next)),
@@ -128,8 +138,16 @@ export function setup(ctx: PanelContext): void {
       set(activeTab, 'references')
     }),
     plugin.on('lsp.diagnosticsUpdated', () => {
-      void refreshDiagnostics()
-    })
+      scheduleDiagnosticsRefresh()
+    }),
+    {
+      dispose() {
+        if (diagRefreshTimer) {
+          clearTimeout(diagRefreshTimer)
+          diagRefreshTimer = null
+        }
+      }
+    }
   )
 
   void plugin.request('lsp.status').then((s) => set(statusAtom, s)).catch(() => {})
