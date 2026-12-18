@@ -25,7 +25,6 @@ import {
   lineNumbers,
   lintGutter,
   rectangularSelection,
-  searchKeymap,
   setDiagnostics,
   StateEffect,
   StateField,
@@ -47,6 +46,13 @@ import {
   filterOtherLocations,
   type CursorSymbolPosition
 } from '../src/navigation.ts'
+import {
+  computeReplacement,
+  findMatches,
+  findNearestMatchIndex,
+  stepMatchIndex,
+  type SearchMatch
+} from '../src/search.ts'
 
 type PeekTab = 'definitions' | 'references' | 'callers' | 'implementations'
 
@@ -88,6 +94,25 @@ const modalTitleEl = document.getElementById('modal-title') as HTMLElement
 const modalCloseBtn = document.getElementById('modal-close') as HTMLButtonElement
 const modalBodyEl = document.getElementById('modal-body') as HTMLElement
 const modalFooterEl = document.getElementById('modal-footer') as HTMLElement
+const searchBarEl = document.getElementById('search-bar') as HTMLElement
+const searchToggleReplaceBtn = document.getElementById('search-toggle-replace') as HTMLButtonElement
+const searchFindBoxEl = document.getElementById('search-find-box') as HTMLElement
+const searchFindInput = document.getElementById('search-find-input') as HTMLInputElement
+const searchFindClearBtn = document.getElementById('search-find-clear') as HTMLButtonElement
+const searchOptCaseBtn = document.getElementById('search-opt-case') as HTMLButtonElement
+const searchOptWordBtn = document.getElementById('search-opt-word') as HTMLButtonElement
+const searchOptRegexBtn = document.getElementById('search-opt-regex') as HTMLButtonElement
+const searchCountEl = document.getElementById('search-count') as HTMLElement
+const searchPrevBtn = document.getElementById('search-prev') as HTMLButtonElement
+const searchNextBtn = document.getElementById('search-next') as HTMLButtonElement
+const searchOptSelectionBtn = document.getElementById('search-opt-selection') as HTMLButtonElement
+const searchCloseBtn = document.getElementById('search-close') as HTMLButtonElement
+const searchReplaceBoxEl = document.getElementById('search-replace-box') as HTMLElement
+const searchReplaceInput = document.getElementById('search-replace-input') as HTMLInputElement
+const searchReplaceClearBtn = document.getElementById('search-replace-clear') as HTMLButtonElement
+const searchOptPreserveCaseBtn = document.getElementById('search-opt-preserve-case') as HTMLButtonElement
+const searchBtnReplace = document.getElementById('search-btn-replace') as HTMLButtonElement
+const searchBtnReplaceAll = document.getElementById('search-btn-replace-all') as HTMLButtonElement
 
 const isMac = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)
 
@@ -202,6 +227,440 @@ const jumpLineField = StateField.define({
   },
   provide: (f: any) => EditorView.decorations.from(f)
 })
+
+// Top Search & Replace match highlight decorations
+const setSearchHighlights = StateEffect.define<{
+  matches: readonly SearchMatch[]
+  activeIndex: number
+}>()
+const searchHighlightsField = StateField.define({
+  create() {
+    return Decoration.none
+  },
+  update(decos: any, tr: any) {
+    decos = decos.map(tr.changes)
+    for (const e of tr.effects) {
+      if (e.is(setSearchHighlights)) {
+        const { matches, activeIndex } = e.value
+        if (matches.length === 0) return Decoration.none
+        const docLen = tr.state.doc.length
+        const ranges: any[] = []
+        for (let i = 0; i < matches.length; i++) {
+          const from = Math.max(0, Math.min(matches[i].from, docLen))
+          const to = Math.max(from, Math.min(matches[i].to, docLen))
+          if (from >= to) continue
+          const cls = i === activeIndex ? 'cm-search-match-current' : 'cm-search-match'
+          ranges.push(Decoration.mark({ class: cls }).range(from, to))
+        }
+        return Decoration.set(ranges, true)
+      }
+    }
+    return decos
+  },
+  provide: (f: any) => EditorView.decorations.from(f)
+})
+
+interface SearchBarState {
+  open: boolean
+  expanded: boolean
+  matchCase: boolean
+  wholeWord: boolean
+  regex: boolean
+  preserveCase: boolean
+  inSelection: boolean
+  scope: { from: number; to: number } | null
+  matches: SearchMatch[]
+  activeIndex: number
+  error: string | null
+  truncated: boolean
+}
+
+const searchState: SearchBarState = {
+  open: false,
+  expanded: false,
+  matchCase: false,
+  wholeWord: false,
+  regex: false,
+  preserveCase: false,
+  inSelection: false,
+  scope: null,
+  matches: [],
+  activeIndex: -1,
+  error: null,
+  truncated: false
+}
+
+function updateSearchBarControls(): void {
+  const query = searchFindInput.value
+  searchFindBoxEl.classList.toggle('has-value', query.length > 0)
+  searchFindBoxEl.classList.toggle('invalid', Boolean(searchState.error))
+  searchReplaceBoxEl.classList.toggle('has-value', searchReplaceInput.value.length > 0)
+
+  searchOptCaseBtn.classList.toggle('active', searchState.matchCase)
+  searchOptCaseBtn.setAttribute('aria-pressed', String(searchState.matchCase))
+  searchOptWordBtn.classList.toggle('active', searchState.wholeWord)
+  searchOptWordBtn.setAttribute('aria-pressed', String(searchState.wholeWord))
+  searchOptRegexBtn.classList.toggle('active', searchState.regex)
+  searchOptRegexBtn.setAttribute('aria-pressed', String(searchState.regex))
+  searchOptSelectionBtn.classList.toggle('active', searchState.inSelection)
+  searchOptSelectionBtn.setAttribute('aria-pressed', String(searchState.inSelection))
+  searchOptPreserveCaseBtn.classList.toggle('active', searchState.preserveCase && !searchState.regex)
+  searchOptPreserveCaseBtn.setAttribute('aria-pressed', String(searchState.preserveCase && !searchState.regex))
+  searchOptPreserveCaseBtn.disabled = searchState.regex
+
+  searchBarEl.classList.toggle('expanded', searchState.expanded)
+  searchToggleReplaceBtn.setAttribute('aria-expanded', String(searchState.expanded))
+
+  searchCountEl.classList.remove('no-results', 'error')
+  searchCountEl.removeAttribute('title')
+
+  if (searchState.error) {
+    searchCountEl.textContent = 'Invalid regex'
+    searchCountEl.title = searchState.error
+    searchCountEl.classList.add('error')
+  } else if (!query) {
+    searchCountEl.textContent = '0 results'
+  } else if (searchState.matches.length === 0) {
+    searchCountEl.textContent = '0 results'
+    searchCountEl.classList.add('no-results')
+  } else {
+    const idx = searchState.activeIndex >= 0 ? searchState.activeIndex + 1 : 1
+    const suffix = searchState.truncated ? '+' : ''
+    searchCountEl.textContent = `${idx}/${searchState.matches.length}${suffix}`
+  }
+
+  const hasMatches = searchState.matches.length > 0
+  searchPrevBtn.disabled = !hasMatches
+  searchNextBtn.disabled = !hasMatches
+  const canReplace = hasMatches && !isEditorReadOnly
+  searchBtnReplace.disabled = !canReplace
+  searchBtnReplaceAll.disabled = !canReplace
+}
+
+function dispatchSearchHighlights(scrollActive = false): void {
+  if (!view) return
+  const effects: any[] = [
+    setSearchHighlights.of({
+      matches: searchState.open ? searchState.matches : [],
+      activeIndex: searchState.open ? searchState.activeIndex : -1
+    })
+  ]
+  if (scrollActive && searchState.activeIndex >= 0 && searchState.activeIndex < searchState.matches.length) {
+    const match = searchState.matches[searchState.activeIndex]
+    effects.push(EditorView.scrollIntoView(match.from, { y: 'center' }))
+  }
+  view.dispatch({ effects })
+}
+
+function recomputeSearch(opts?: { scrollToActive?: boolean; preferredOffset?: number }): void {
+  if (!view || !searchState.open) {
+    updateSearchBarControls()
+    return
+  }
+  const docText = view.state.doc.toString()
+  const query = searchFindInput.value
+  const result = findMatches(docText, query, {
+    matchCase: searchState.matchCase,
+    wholeWord: searchState.wholeWord,
+    regex: searchState.regex,
+    scope: searchState.inSelection ? searchState.scope : null
+  })
+
+  searchState.matches = result.matches
+  searchState.error = result.error
+  searchState.truncated = result.truncated
+
+  if (result.matches.length === 0) {
+    searchState.activeIndex = -1
+  } else if (opts?.preferredOffset !== undefined) {
+    searchState.activeIndex = findNearestMatchIndex(result.matches, opts.preferredOffset)
+  } else if (opts?.scrollToActive) {
+    const cursorPos = view.state.selection.main.from
+    searchState.activeIndex = findNearestMatchIndex(result.matches, cursorPos)
+  } else if (searchState.activeIndex < 0 || searchState.activeIndex >= result.matches.length) {
+    searchState.activeIndex = 0
+  }
+
+  updateSearchBarControls()
+  dispatchSearchHighlights(Boolean(opts?.scrollToActive))
+}
+
+function navigateSearchMatch(delta: 1 | -1): void {
+  if (!view || !searchState.open) return
+  if (searchState.matches.length === 0) {
+    recomputeSearch({ scrollToActive: true })
+    return
+  }
+  searchState.activeIndex = stepMatchIndex(searchState.matches.length, searchState.activeIndex, delta)
+  const match = searchState.matches[searchState.activeIndex]
+  updateSearchBarControls()
+  if (match) {
+    suppressCursorInspect = true
+    try {
+      view.dispatch({
+        selection: { anchor: match.from, head: match.to },
+        effects: [
+          setSearchHighlights.of({
+            matches: searchState.matches,
+            activeIndex: searchState.activeIndex
+          }),
+          EditorView.scrollIntoView(match.from, { y: 'center' })
+        ]
+      })
+    } finally {
+      suppressCursorInspect = false
+    }
+  }
+}
+
+function replaceCurrentSearchMatch(): void {
+  if (!view || !searchState.open || isEditorReadOnly) return
+  if (searchState.matches.length === 0 || searchState.activeIndex < 0) return
+
+  const match = searchState.matches[searchState.activeIndex]
+  const matchedText = view.state.doc.sliceString(match.from, match.to)
+  const insert = computeReplacement(matchedText, searchFindInput.value, searchReplaceInput.value, {
+    matchCase: searchState.matchCase,
+    regex: searchState.regex,
+    preserveCase: searchState.preserveCase
+  })
+
+  if (searchState.scope) {
+    const delta = insert.length - (match.to - match.from)
+    searchState.scope = {
+      from: searchState.scope.from,
+      to: Math.max(searchState.scope.from, searchState.scope.to + delta)
+    }
+  }
+
+  view.dispatch({
+    changes: { from: match.from, to: match.to, insert },
+    selection: { anchor: match.from + insert.length },
+    effects: EditorView.scrollIntoView(match.from + insert.length, { y: 'center' })
+  })
+
+  recomputeSearch({ scrollToActive: true, preferredOffset: match.from + insert.length })
+}
+
+function replaceAllSearchMatches(): void {
+  if (!view || !searchState.open || isEditorReadOnly) return
+  if (searchState.matches.length === 0) return
+
+  const query = searchFindInput.value
+  const replacement = searchReplaceInput.value
+  const opts = {
+    matchCase: searchState.matchCase,
+    regex: searchState.regex,
+    preserveCase: searchState.preserveCase
+  }
+
+  let totalDelta = 0
+  const changes = searchState.matches.map((m) => {
+    const matchedText = view.state.doc.sliceString(m.from, m.to)
+    const insert = computeReplacement(matchedText, query, replacement, opts)
+    totalDelta += insert.length - (m.to - m.from)
+    return { from: m.from, to: m.to, insert }
+  })
+
+  const count = changes.length
+  if (searchState.scope) {
+    searchState.scope = {
+      from: searchState.scope.from,
+      to: Math.max(searchState.scope.from, searchState.scope.to + totalDelta)
+    }
+  }
+
+  view.dispatch({ changes })
+  showToast(`Replaced ${count} ${count === 1 ? 'occurrence' : 'occurrences'}`)
+  recomputeSearch({ scrollToActive: false })
+}
+
+function openSearchBar(opts: { expandReplace: boolean }): void {
+  if (!view) return
+  closeContextMenu()
+  closeRefactorPopup()
+
+  const wasOpen = searchState.open
+  searchState.open = true
+  searchState.expanded = opts.expandReplace
+  searchBarEl.classList.add('open')
+
+  // Pre-fill Find input with single-line editor selection when available
+  let filledFromSelection = false
+  const sel = view.state.selection.main
+  if (!sel.empty) {
+    const selectedText = view.state.doc.sliceString(sel.from, sel.to)
+    if (!selectedText.includes('\n') && selectedText.length <= 200) {
+      if (searchFindInput.value !== selectedText) {
+        searchFindInput.value = selectedText
+        filledFromSelection = true
+      }
+    }
+  }
+
+  if (!wasOpen) {
+    searchState.inSelection = false
+    searchState.scope = null
+  }
+
+  recomputeSearch({ scrollToActive: true })
+
+  const focusReplace = opts.expandReplace && searchFindInput.value.length > 0 && !filledFromSelection
+  const targetInput = focusReplace ? searchReplaceInput : searchFindInput
+  targetInput.focus()
+  targetInput.select()
+}
+
+function closeSearchBar(): void {
+  if (!searchState.open) return
+  searchState.open = false
+  searchState.inSelection = false
+  searchState.scope = null
+  searchState.matches = []
+  searchState.activeIndex = -1
+  searchState.error = null
+  searchBarEl.classList.remove('open')
+  dispatchSearchHighlights(false)
+  view?.focus()
+}
+
+function setSearchReplaceExpanded(expanded: boolean): void {
+  searchState.expanded = expanded
+  updateSearchBarControls()
+  if (expanded) {
+    if (searchFindInput.value.length > 0) {
+      searchReplaceInput.focus()
+      searchReplaceInput.select()
+    } else {
+      searchFindInput.focus()
+    }
+  } else {
+    searchFindInput.focus()
+  }
+}
+
+function toggleFindInSelection(): void {
+  if (!view) return
+  if (searchState.inSelection) {
+    searchState.inSelection = false
+    searchState.scope = null
+  } else {
+    const sel = view.state.selection.main
+    if (sel.empty) {
+      showToast('Select text in the editor to search within selection')
+      return
+    }
+    searchState.inSelection = true
+    searchState.scope = { from: sel.from, to: sel.to }
+  }
+  recomputeSearch({ scrollToActive: true })
+}
+
+function bindSearchBarEvents(): void {
+  const modLabel = isMac ? '⌘' : 'Ctrl+'
+  const altLabel = isMac ? '⌥' : 'Alt+'
+  searchToggleReplaceBtn.title = `Toggle Replace (${modLabel}R)`
+  searchOptCaseBtn.title = `Match Case (${altLabel}C)`
+  searchOptWordBtn.title = `Match Whole Word (${altLabel}W)`
+  searchOptRegexBtn.title = `Use Regular Expression (${altLabel}X)`
+  searchOptPreserveCaseBtn.title = `Preserve Case (${altLabel}P)`
+  searchBtnReplaceAll.title = `Replace all matches (${modLabel}Enter)`
+
+  searchToggleReplaceBtn.addEventListener('click', () => {
+    setSearchReplaceExpanded(!searchState.expanded)
+  })
+
+  searchFindInput.addEventListener('input', () => {
+    recomputeSearch({ scrollToActive: true })
+  })
+  searchFindInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault()
+      navigateSearchMatch(e.shiftKey ? -1 : 1)
+    } else if (e.key === 'Escape') {
+      e.preventDefault()
+      closeSearchBar()
+    }
+  })
+
+  searchReplaceInput.addEventListener('input', () => {
+    updateSearchBarControls()
+  })
+  searchReplaceInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault()
+      if (e.metaKey || e.ctrlKey) {
+        replaceAllSearchMatches()
+      } else {
+        replaceCurrentSearchMatch()
+      }
+    } else if (e.key === 'Escape') {
+      e.preventDefault()
+      closeSearchBar()
+    }
+  })
+
+  searchFindClearBtn.addEventListener('click', () => {
+    searchFindInput.value = ''
+    recomputeSearch({ scrollToActive: false })
+    searchFindInput.focus()
+  })
+  searchReplaceClearBtn.addEventListener('click', () => {
+    searchReplaceInput.value = ''
+    updateSearchBarControls()
+    searchReplaceInput.focus()
+  })
+
+  searchOptCaseBtn.addEventListener('click', () => {
+    searchState.matchCase = !searchState.matchCase
+    recomputeSearch({ scrollToActive: true })
+  })
+  searchOptWordBtn.addEventListener('click', () => {
+    searchState.wholeWord = !searchState.wholeWord
+    recomputeSearch({ scrollToActive: true })
+  })
+  searchOptRegexBtn.addEventListener('click', () => {
+    searchState.regex = !searchState.regex
+    recomputeSearch({ scrollToActive: true })
+  })
+  searchOptPreserveCaseBtn.addEventListener('click', () => {
+    if (searchState.regex) return
+    searchState.preserveCase = !searchState.preserveCase
+    updateSearchBarControls()
+  })
+  searchOptSelectionBtn.addEventListener('click', () => {
+    toggleFindInSelection()
+  })
+
+  searchPrevBtn.addEventListener('click', () => navigateSearchMatch(-1))
+  searchNextBtn.addEventListener('click', () => navigateSearchMatch(1))
+  searchBtnReplace.addEventListener('click', () => replaceCurrentSearchMatch())
+  searchBtnReplaceAll.addEventListener('click', () => replaceAllSearchMatches())
+  searchCloseBtn.addEventListener('click', () => closeSearchBar())
+
+  searchBarEl.addEventListener('keydown', (e) => {
+    if (e.altKey && !e.metaKey && !e.ctrlKey) {
+      const code = e.code
+      if (code === 'KeyC') {
+        e.preventDefault()
+        searchState.matchCase = !searchState.matchCase
+        recomputeSearch({ scrollToActive: true })
+      } else if (code === 'KeyW') {
+        e.preventDefault()
+        searchState.wholeWord = !searchState.wholeWord
+        recomputeSearch({ scrollToActive: true })
+      } else if (code === 'KeyX') {
+        e.preventDefault()
+        searchState.regex = !searchState.regex
+        recomputeSearch({ scrollToActive: true })
+      } else if (code === 'KeyP' && !searchState.regex) {
+        e.preventDefault()
+        searchState.preserveCase = !searchState.preserveCase
+        updateSearchBarControls()
+      }
+    }
+  })
+}
 
 function buildHighlightStyle(dark: boolean) {
   return HighlightStyle.define(
@@ -2048,6 +2507,7 @@ async function bootstrap(): Promise<void> {
       highlightSelectionMatches(),
       lintGutter(),
       jumpLineField,
+      searchHighlightsField,
       cmdHoverField,
       StreamLanguage.define(kotlin),
       themeCompartment.of(syntaxHighlighting(buildHighlightStyle(isDarkMode()))),
@@ -2056,9 +2516,44 @@ async function bootstrap(): Promise<void> {
       keymap.of([
         ...defaultKeymap,
         ...historyKeymap,
-        ...searchKeymap,
         ...foldKeymap,
         indentWithTab,
+        { key: 'Mod-f', run: () => { openSearchBar({ expandReplace: false }); return true } },
+        { key: 'Mod-r', run: () => { openSearchBar({ expandReplace: true }); return true } },
+        { key: 'Mod-Alt-f', run: () => { openSearchBar({ expandReplace: true }); return true } },
+        { key: 'Ctrl-h', run: () => { openSearchBar({ expandReplace: true }); return true } },
+        {
+          key: 'Mod-g',
+          run: () => {
+            if (!searchState.open) return false
+            navigateSearchMatch(1)
+            return true
+          }
+        },
+        {
+          key: 'Mod-Shift-g',
+          run: () => {
+            if (!searchState.open) return false
+            navigateSearchMatch(-1)
+            return true
+          }
+        },
+        {
+          key: 'F3',
+          run: () => {
+            if (!searchState.open) return false
+            navigateSearchMatch(1)
+            return true
+          }
+        },
+        {
+          key: 'Shift-F3',
+          run: () => {
+            if (!searchState.open) return false
+            navigateSearchMatch(-1)
+            return true
+          }
+        },
         { key: 'F12', run: () => { void runSmartNavigation(); return true } },
         { key: 'Mod-b', run: () => { void runSmartNavigation(); return true } },
         { key: 'Mod-Shift-b', run: () => { void runTypeDefinition(); return true } },
@@ -2078,16 +2573,21 @@ async function bootstrap(): Promise<void> {
         { key: 'Alt-Backspace', run: () => { void runSafeDeleteDialog(); return true } }
       ]),
       EditorView.updateListener.of((update: any) => {
-        if (update.docChanged && !suppressEditorChange) {
-          const nextText = update.state.doc.toString()
-          docSession.change(nextText)
-          if (currentPath) {
-            if (syncTimer !== null) window.clearTimeout(syncTimer)
-            syncTimer = window.setTimeout(() => {
-              if (currentPath) {
-                void orca.plugin.request('lsp.syncDocument', { path: currentPath, text: nextText }).catch(() => {})
-              }
-            }, 350)
+        if (update.docChanged) {
+          if (searchState.open) {
+            recomputeSearch({ scrollToActive: false })
+          }
+          if (!suppressEditorChange) {
+            const nextText = update.state.doc.toString()
+            docSession.change(nextText)
+            if (currentPath) {
+              if (syncTimer !== null) window.clearTimeout(syncTimer)
+              syncTimer = window.setTimeout(() => {
+                if (currentPath) {
+                  void orca.plugin.request('lsp.syncDocument', { path: currentPath, text: nextText }).catch(() => {})
+                }
+              }, 350)
+            }
           }
           return
         }
@@ -2158,6 +2658,27 @@ async function bootstrap(): Promise<void> {
 
   // Cursor pointer & IntelliJ-style blue underline feedback when holding Cmd / Ctrl
   window.addEventListener('keydown', (e) => {
+    const modPressed = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey
+    const keyLower = e.key.toLowerCase()
+    if (modPressed && !e.shiftKey && !e.altKey && keyLower === 'f') {
+      e.preventDefault()
+      openSearchBar({ expandReplace: false })
+      return
+    }
+    if (
+      (modPressed && !e.shiftKey && !e.altKey && keyLower === 'r') ||
+      (isMac && e.metaKey && e.altKey && !e.ctrlKey && !e.shiftKey && keyLower === 'f') ||
+      (!isMac && e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && keyLower === 'h')
+    ) {
+      e.preventDefault()
+      openSearchBar({ expandReplace: true })
+      return
+    }
+    if (searchState.open && ((modPressed && !e.altKey && keyLower === 'g') || (!e.metaKey && !e.ctrlKey && !e.altKey && e.key === 'F3'))) {
+      e.preventDefault()
+      navigateSearchMatch(e.shiftKey ? -1 : 1)
+      return
+    }
     if (e.key === 'Escape' && refactorModalEl.classList.contains('open')) {
       e.preventDefault()
       closeRefactorModal()
@@ -2201,6 +2722,11 @@ async function bootstrap(): Promise<void> {
       e.preventDefault()
       closeContextMenu()
       view?.focus()
+      return
+    }
+    if (e.key === 'Escape' && searchState.open) {
+      e.preventDefault()
+      closeSearchBar()
       return
     }
     if (contextMenuEl.classList.contains('open') && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
@@ -2281,6 +2807,9 @@ async function bootstrap(): Promise<void> {
       void orca.plugin.request('lsp.syncDocument', { path: currentPath, text: nextText }).catch(() => {})
     }
   })
+
+  // Top Search & Replace bar
+  bindSearchBarEvents()
 
   // Topbar Refactor & Back / Forward navigation buttons
   btnRefactor.addEventListener('click', () => {

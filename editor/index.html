@@ -221,6 +221,281 @@
         border-radius: 2px;
         animation: jumpFade 1.8s ease-out forwards;
       }
+      .cm-search-match {
+        background: rgba(234, 179, 8, 0.24);
+        border-radius: 2px;
+      }
+      .cm-search-match-current {
+        background: rgba(249, 115, 22, 0.44);
+        outline: 1px solid rgba(251, 146, 60, 0.92);
+        border-radius: 2px;
+      }
+      :root.light .cm-search-match {
+        background: rgba(250, 204, 21, 0.42);
+      }
+      :root.light .cm-search-match-current {
+        background: rgba(249, 115, 22, 0.34);
+        outline: 1px solid rgba(234, 88, 12, 0.85);
+      }
+      /* Top Search & Replace bar (Android Studio / IntelliJ New UI inspired) */
+      .search-bar {
+        display: none;
+        flex-direction: column;
+        gap: 5px;
+        padding: 6px 10px;
+        border-bottom: 1px solid var(--orca-border, rgba(255, 255, 255, 0.1));
+        background: var(--orca-card, #1b1c20);
+        flex-shrink: 0;
+        user-select: none;
+      }
+      .search-bar.open {
+        display: flex;
+      }
+      .search-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-height: 28px;
+      }
+      .search-replace-row {
+        display: none;
+      }
+      .search-bar.expanded .search-replace-row {
+        display: flex;
+      }
+      .search-chevron {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 22px;
+        height: 22px;
+        padding: 0;
+        border: 0;
+        border-radius: 5px;
+        background: transparent;
+        color: var(--orca-muted-foreground, #a1a1aa);
+        cursor: pointer;
+        flex-shrink: 0;
+        transition: background 0.12s ease, color 0.12s ease;
+      }
+      .search-chevron:hover {
+        background: var(--orca-accent, rgba(255, 255, 255, 0.1));
+        color: var(--orca-foreground, #fff);
+      }
+      .search-chevron svg {
+        transition: transform 0.14s ease;
+      }
+      .search-bar.expanded .search-chevron svg {
+        transform: rotate(90deg);
+      }
+      .search-row-spacer {
+        width: 22px;
+        flex-shrink: 0;
+      }
+      .search-input-box {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        flex: 0 1 340px;
+        min-width: 190px;
+        height: 28px;
+        padding: 0 4px 0 8px;
+        border-radius: 6px;
+        border: 1px solid var(--orca-border, rgba(255, 255, 255, 0.14));
+        background: var(--orca-background, #141416);
+        transition: border-color 0.12s ease, box-shadow 0.12s ease;
+      }
+      .search-input-box:focus-within {
+        border-color: #3b82f6;
+        box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.24);
+      }
+      .search-input-box.invalid {
+        border-color: #ef4444;
+        box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.22);
+      }
+      .search-leading-icon {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        color: var(--orca-muted-foreground, #71717a);
+        flex-shrink: 0;
+      }
+      .search-input {
+        flex: 1;
+        min-width: 0;
+        height: 100%;
+        border: 0;
+        background: transparent;
+        color: var(--orca-foreground, #e4e4e7);
+        font-family: var(--orca-font-sans, -apple-system, BlinkMacSystemFont, sans-serif);
+        font-size: 12.5px;
+        outline: none;
+      }
+      .search-input::placeholder {
+        color: var(--orca-muted-foreground, #71717a);
+      }
+      .search-clear-btn {
+        display: none;
+        align-items: center;
+        justify-content: center;
+        width: 18px;
+        height: 18px;
+        padding: 0;
+        border: 0;
+        border-radius: 4px;
+        background: transparent;
+        color: var(--orca-muted-foreground, #71717a);
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+      .search-input-box.has-value .search-clear-btn {
+        display: inline-flex;
+      }
+      .search-clear-btn:hover {
+        background: var(--orca-accent, rgba(255, 255, 255, 0.1));
+        color: var(--orca-foreground, #fff);
+      }
+      .search-toggles {
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+        flex-shrink: 0;
+      }
+      .search-toggle {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        height: 20px;
+        min-width: 22px;
+        padding: 0 4px;
+        border: 1px solid transparent;
+        border-radius: 4px;
+        background: transparent;
+        color: var(--orca-muted-foreground, #a1a1aa);
+        font-family: var(--orca-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+        font-size: 11px;
+        font-weight: 600;
+        line-height: 1;
+        cursor: pointer;
+        transition: background 0.1s ease, color 0.1s ease, border-color 0.1s ease;
+      }
+      .search-toggle:hover:not(:disabled) {
+        background: var(--orca-accent, rgba(255, 255, 255, 0.1));
+        color: var(--orca-foreground, #fff);
+      }
+      .search-toggle.active {
+        background: rgba(59, 130, 246, 0.24);
+        border-color: rgba(59, 130, 246, 0.55);
+        color: #60a5fa;
+      }
+      :root.light .search-toggle.active {
+        background: rgba(37, 99, 235, 0.14);
+        border-color: rgba(37, 99, 235, 0.4);
+        color: #1d4ed8;
+      }
+      .search-toggle:disabled {
+        opacity: 0.38;
+        cursor: default;
+      }
+      .search-count {
+        font-family: var(--orca-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+        font-variant-numeric: tabular-nums;
+        font-size: 11.5px;
+        color: var(--orca-muted-foreground, #a1a1aa);
+        min-width: 68px;
+        padding: 0 4px;
+        white-space: nowrap;
+        flex-shrink: 0;
+      }
+      .search-count.no-results,
+      .search-count.error {
+        color: #f87171;
+      }
+      :root.light .search-count.no-results,
+      :root.light .search-count.error {
+        color: #dc2626;
+      }
+      .search-nav-group {
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+        flex-shrink: 0;
+      }
+      .search-icon-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 24px;
+        height: 24px;
+        padding: 0;
+        border: 1px solid transparent;
+        border-radius: 5px;
+        background: transparent;
+        color: var(--orca-muted-foreground, #a1a1aa);
+        cursor: pointer;
+        flex-shrink: 0;
+        transition: background 0.1s ease, color 0.1s ease, border-color 0.1s ease;
+      }
+      .search-icon-btn:hover:not(:disabled) {
+        background: var(--orca-accent, rgba(255, 255, 255, 0.1));
+        color: var(--orca-foreground, #fff);
+      }
+      .search-icon-btn:disabled {
+        opacity: 0.35;
+        cursor: default;
+      }
+      .search-icon-btn.active {
+        background: rgba(59, 130, 246, 0.22);
+        border-color: rgba(59, 130, 246, 0.5);
+        color: #60a5fa;
+      }
+      :root.light .search-icon-btn.active {
+        background: rgba(37, 99, 235, 0.14);
+        border-color: rgba(37, 99, 235, 0.4);
+        color: #1d4ed8;
+      }
+      .search-sep {
+        width: 1px;
+        height: 15px;
+        margin: 0 3px;
+        background: var(--orca-border, rgba(255, 255, 255, 0.12));
+        flex-shrink: 0;
+      }
+      .search-close {
+        margin-left: auto;
+      }
+      .search-replace-actions {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        flex-shrink: 0;
+      }
+      .search-action-btn {
+        appearance: none;
+        height: 26px;
+        padding: 0 10px;
+        border-radius: 5px;
+        border: 1px solid var(--orca-border, rgba(255, 255, 255, 0.14));
+        background: var(--orca-secondary, rgba(255, 255, 255, 0.06));
+        color: var(--orca-foreground, #e4e4e7);
+        font-family: inherit;
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+        white-space: nowrap;
+        transition: background 0.1s ease, border-color 0.1s ease;
+      }
+      .search-action-btn:hover:not(:disabled) {
+        background: var(--orca-accent, rgba(255, 255, 255, 0.13));
+        border-color: rgba(255, 255, 255, 0.22);
+      }
+      :root.light .search-action-btn:hover:not(:disabled) {
+        border-color: rgba(0, 0, 0, 0.2);
+      }
+      .search-action-btn:disabled {
+        opacity: 0.4;
+        cursor: default;
+      }
       @keyframes jumpFade {
         0% {
           background: rgba(59, 130, 246, 0.35);
@@ -811,6 +1086,190 @@
               <path d="M6 3.5L10.5 8 6 12.5" />
             </svg>
           </button>
+        </div>
+      </div>
+
+      <div id="search-bar" class="search-bar" role="search" aria-label="Find and Replace">
+        <div class="search-row search-find-row">
+          <button
+            id="search-toggle-replace"
+            type="button"
+            class="search-chevron"
+            aria-expanded="false"
+            aria-label="Toggle Replace"
+            title="Toggle Replace (⌘R)"
+          >
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M6 3.5L10.5 8 6 12.5" />
+            </svg>
+          </button>
+
+          <div id="search-find-box" class="search-input-box">
+            <span class="search-leading-icon" aria-hidden="true">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="7" cy="7" r="4.5" />
+                <path d="M10.5 10.5L14 14" />
+              </svg>
+            </span>
+            <input
+              id="search-find-input"
+              class="search-input"
+              type="text"
+              placeholder="Search"
+              autocomplete="off"
+              autocorrect="off"
+              autocapitalize="off"
+              spellcheck="false"
+              aria-label="Find"
+            />
+            <button
+              id="search-find-clear"
+              type="button"
+              class="search-clear-btn"
+              aria-label="Clear search"
+              title="Clear"
+            >
+              <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
+              </svg>
+            </button>
+            <div class="search-toggles">
+              <button
+                id="search-opt-case"
+                type="button"
+                class="search-toggle"
+                aria-pressed="false"
+                title="Match Case (⌥C)"
+              >
+                Cc
+              </button>
+              <button
+                id="search-opt-word"
+                type="button"
+                class="search-toggle"
+                aria-pressed="false"
+                title="Match Whole Word (⌥W)"
+              >
+                W
+              </button>
+              <button
+                id="search-opt-regex"
+                type="button"
+                class="search-toggle"
+                aria-pressed="false"
+                title="Use Regular Expression (⌥X)"
+              >
+                .*
+              </button>
+            </div>
+          </div>
+
+          <span id="search-count" class="search-count" aria-live="polite">0 results</span>
+
+          <div class="search-nav-group">
+            <button
+              id="search-prev"
+              type="button"
+              class="search-icon-btn"
+              aria-label="Previous Match"
+              title="Previous Match (⇧Enter)"
+              disabled
+            >
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M8 12.5V3.5M4 7.5L8 3.5l4 4" />
+              </svg>
+            </button>
+            <button
+              id="search-next"
+              type="button"
+              class="search-icon-btn"
+              aria-label="Next Match"
+              title="Next Match (Enter)"
+              disabled
+            >
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M8 3.5v9M4 8.5l4 4 4-4" />
+              </svg>
+            </button>
+            <span class="search-sep" aria-hidden="true"></span>
+            <button
+              id="search-opt-selection"
+              type="button"
+              class="search-icon-btn"
+              aria-pressed="false"
+              aria-label="Find in Selection"
+              title="Find in Selection"
+            >
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+                <path d="M3 4h10M3 8h7M3 12h10" />
+              </svg>
+            </button>
+          </div>
+
+          <button
+            id="search-close"
+            type="button"
+            class="search-icon-btn search-close"
+            aria-label="Close Search"
+            title="Close (Esc)"
+          >
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+              <path d="M4 4l8 8M12 4l-8 8" />
+            </svg>
+          </button>
+        </div>
+
+        <div class="search-row search-replace-row">
+          <span class="search-row-spacer" aria-hidden="true"></span>
+          <div id="search-replace-box" class="search-input-box">
+            <span class="search-leading-icon" aria-hidden="true">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 5.5h8.5L9 3M13 10.5H4.5L7 13" />
+              </svg>
+            </span>
+            <input
+              id="search-replace-input"
+              class="search-input"
+              type="text"
+              placeholder="Replace"
+              autocomplete="off"
+              autocorrect="off"
+              autocapitalize="off"
+              spellcheck="false"
+              aria-label="Replace"
+            />
+            <button
+              id="search-replace-clear"
+              type="button"
+              class="search-clear-btn"
+              aria-label="Clear replacement"
+              title="Clear"
+            >
+              <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
+              </svg>
+            </button>
+            <div class="search-toggles">
+              <button
+                id="search-opt-preserve-case"
+                type="button"
+                class="search-toggle"
+                aria-pressed="false"
+                title="Preserve Case (⌥P)"
+              >
+                Aa
+              </button>
+            </div>
+          </div>
+
+          <div class="search-replace-actions">
+            <button id="search-btn-replace" type="button" class="search-action-btn" title="Replace current match (Enter)" disabled>
+              Replace
+            </button>
+            <button id="search-btn-replace-all" type="button" class="search-action-btn" title="Replace all matches (⌘Enter)" disabled>
+              Replace All
+            </button>
+          </div>
         </div>
       </div>
 
