@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Kotlin LSP Editor</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: var(--orca-background, #141416);
+        color: var(--orca-foreground, #e4e4e7);
+        font-family: var(--orca-font-sans, -apple-system, BlinkMacSystemFont, sans-serif);
+        font-size: 13px;
+      }
+      .shell {
+        display: flex;
+        flex-direction: column;
+        width: 100%;
+        height: 100%;
+      }
+      .topbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 5px 10px;
+        border-bottom: 1px solid var(--orca-border, rgba(255, 255, 255, 0.08));
+        background: var(--orca-card, #18181b);
+        flex-shrink: 0;
+        min-height: 32px;
+      }
+      .path-wrap {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+        flex: 1;
+      }
+      .status-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 999px;
+        flex-shrink: 0;
+        background: var(--orca-muted-foreground, #71717a);
+      }
+      .status-dot.ready {
+        background: #22c55e;
+      }
+      .status-dot.indexing,
+      .status-dot.starting {
+        background: #3b82f6;
+        animation: pulse 1.2s ease-in-out infinite;
+      }
+      .status-dot.error {
+        background: #ef4444;
+      }
+      @keyframes pulse {
+        0%,
+        100% {
+          opacity: 1;
+        }
+        50% {
+          opacity: 0.35;
+        }
+      }
+      .file-path {
+        font-family: var(--orca-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+        font-size: 11.5px;
+        color: var(--orca-muted-foreground, #a1a1aa);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .actions {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        flex-shrink: 0;
+      }
+      .btn {
+        appearance: none;
+        border: 1px solid var(--orca-border, rgba(255, 255, 255, 0.1));
+        background: var(--orca-secondary, rgba(255, 255, 255, 0.05));
+        color: var(--orca-secondary-foreground, #e4e4e7);
+        border-radius: var(--orca-radius, 6px);
+        padding: 3px 8px;
+        font-size: 11.5px;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .btn:hover {
+        background: var(--orca-accent, rgba(255, 255, 255, 0.12));
+        color: var(--orca-accent-foreground, #fff);
+      }
+      .btn:disabled {
+        opacity: 0.45;
+        cursor: default;
+      }
+      .editor-host {
+        flex: 1;
+        min-height: 0;
+        position: relative;
+        overflow: hidden;
+      }
+      .cm-editor {
+        height: 100%;
+        background: var(--orca-background, #141416);
+        color: var(--orca-foreground, #e4e4e7);
+      }
+      .cm-scroller {
+        overflow: auto;
+        font-family: var(--editor-font-family, var(--orca-font-mono, ui-monospace, Menlo, monospace));
+        font-size: var(--editor-font-size, 13px);
+        line-height: var(--editor-line-height, 1.55);
+      }
+      .cm-gutters {
+        background: var(--orca-background, #141416) !important;
+        color: var(--orca-muted-foreground, #71717a) !important;
+        border-right: 1px solid var(--orca-border, rgba(255, 255, 255, 0.08)) !important;
+      }
+      .cm-activeLineGutter {
+        background: rgba(128, 128, 128, 0.14) !important;
+        color: var(--orca-foreground, #e4e4e7) !important;
+      }
+      .cm-activeLine {
+        background: rgba(128, 128, 128, 0.09) !important;
+      }
+      .cm-cursor,
+      .cm-dropCursor {
+        border-left-color: var(--orca-foreground, #e4e4e7) !important;
+      }
+      .cm-selectionBackground,
+      .cm-content ::selection {
+        background: rgba(59, 130, 246, 0.28) !important;
+      }
+      .cm-editor.cmd-held .cm-content {
+        cursor: pointer;
+      }
+      .cm-jump-highlight {
+        background: rgba(59, 130, 246, 0.25);
+        border-radius: 2px;
+        animation: jumpFade 1.8s ease-out forwards;
+      }
+      @keyframes jumpFade {
+        0% {
+          background: rgba(59, 130, 246, 0.35);
+        }
+        100% {
+          background: rgba(59, 130, 246, 0.08);
+        }
+      }
+      .cm-tooltip {
+        background: var(--orca-popover, #1f1f23) !important;
+        color: var(--orca-popover-foreground, #f4f4f5) !important;
+        border: 1px solid var(--orca-border, rgba(255, 255, 255, 0.14)) !important;
+        border-radius: var(--orca-radius, 6px) !important;
+        padding: 6px 10px !important;
+        max-width: 560px;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+      }
+      .hover-body {
+        font-family: var(--orca-font-mono, ui-monospace, Menlo, monospace);
+        font-size: 12px;
+        white-space: pre-wrap;
+        word-break: break-word;
+        max-height: 240px;
+        overflow: auto;
+      }
+      .peek-drawer {
+        display: none;
+        flex-direction: column;
+        border-top: 1px solid var(--orca-border, rgba(255, 255, 255, 0.12));
+        background: var(--orca-card, #18181b);
+        max-height: 38%;
+        min-height: 120px;
+        flex-shrink: 0;
+      }
+      .peek-drawer.open {
+        display: flex;
+      }
+      .peek-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 5px 10px;
+        border-bottom: 1px solid var(--orca-border, rgba(255, 255, 255, 0.08));
+        font-size: 12px;
+        font-weight: 500;
+      }
+      .peek-list {
+        overflow: auto;
+        padding: 4px;
+        flex: 1;
+      }
+      .peek-item {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        width: 100%;
+        text-align: left;
+        border: 0;
+        background: transparent;
+        color: inherit;
+        padding: 5px 8px;
+        border-radius: 5px;
+        cursor: pointer;
+      }
+      .peek-item:hover {
+        background: var(--orca-accent, rgba(255, 255, 255, 0.08));
+      }
+      .peek-loc {
+        font-family: var(--orca-font-mono, ui-monospace, Menlo, monospace);
+        font-size: 11.5px;
+        color: var(--orca-primary, #60a5fa);
+      }
+      .peek-preview {
+        font-family: var(--orca-font-mono, ui-monospace, Menlo, monospace);
+        font-size: 11.5px;
+        color: var(--orca-muted-foreground, #a1a1aa);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .toast {
+        position: absolute;
+        right: 12px;
+        bottom: 12px;
+        background: var(--orca-popover, #27272a);
+        color: var(--orca-popover-foreground, #f4f4f5);
+        border: 1px solid var(--orca-border, rgba(255, 255, 255, 0.14));
+        border-radius: 6px;
+        padding: 6px 10px;
+        font-size: 12px;
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity 0.15s ease;
+        z-index: 20;
+      }
+      .toast.show {
+        opacity: 1;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="shell">
+      <div class="topbar">
+        <div class="path-wrap">
+          <span id="status-dot" class="status-dot" title="Kotlin LSP status"></span>
+          <span id="file-path" class="file-path">Resolving Kotlin file…</span>
+        </div>
+        <div class="actions">
+          <button id="btn-def" class="btn" title="Go to Definition (Cmd+Click or F12)">Definition</button>
+          <button id="btn-refs" class="btn" title="Find Usages (Shift+F12 / Alt+F7)">Usages</button>
+          <button id="btn-calls" class="btn" title="Incoming Callers (Ctrl+Alt+H)">Callers</button>
+          <button id="btn-impl" class="btn" title="Go to Implementations (Cmd+Alt+B)">Impl</button>
+        </div>
+      </div>
+
+      <div id="editor" class="editor-host">
+        <div id="toast" class="toast"></div>
+      </div>
+
+      <div id="peek" class="peek-drawer">
+        <div class="peek-header">
+          <span id="peek-title">References</span>
+          <button id="peek-close" class="btn">Close</button>
+        </div>
+        <div id="peek-list" class="peek-list"></div>
+      </div>
+    </div>
+
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

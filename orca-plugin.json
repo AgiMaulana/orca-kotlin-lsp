@@ -1,0 +1,110 @@
+{
+  "manifestVersion": 2,
+  "id": "kotlin-lsp",
+  "name": "Kotlin LSP",
+  "version": "0.1.0",
+  "description": "JetBrains Kotlin LSP for Orca: Cmd+Click go-to-definition, find usages, call hierarchy, hover types, diagnostics, and a shared MCP server for agents.",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "customEditors": [
+      {
+        "id": "kotlin-editor",
+        "title": "Kotlin LSP",
+        "extensions": [".kt", ".kts"],
+        "entry": "editor/index.html",
+        "priority": "default",
+        "contentKind": "text",
+        "frame": "isolated"
+      }
+    ],
+    "panels": [
+      {
+        "id": "kotlin-lsp",
+        "title": "Kotlin LSP",
+        "icon": "code",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "kotlin-lsp-status",
+        "text": "Kotlin LSP",
+        "icon": "code",
+        "tone": "neutral",
+        "tooltip": "Kotlin Language Server status (click to start)",
+        "alignment": "left",
+        "command": "kotlin-lsp.start"
+      }
+    ],
+    "commands": [
+      {
+        "id": "kotlin-lsp.start",
+        "title": "Kotlin LSP: Start for Active Workspace",
+        "when": "workspace"
+      },
+      {
+        "id": "kotlin-lsp.restart",
+        "title": "Kotlin LSP: Restart Daemon",
+        "when": "workspace"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.changed"
+      }
+    ],
+    "settings": [
+      {
+        "key": "kotlinLspPath",
+        "title": "kotlin-lsp Binary Path",
+        "description": "Optional override for the JetBrains kotlin-lsp executable. Leave blank to auto-detect on PATH / Homebrew.",
+        "type": "string",
+        "default": "",
+        "placeholder": "/opt/homebrew/bin/kotlin-lsp"
+      },
+      {
+        "key": "jdkHome",
+        "title": "Full JDK Home (with jlink)",
+        "description": "Optional JAVA_HOME override used for Gradle import (required for Android Gradle Plugin JdkImageTransform). Leave blank to auto-detect OpenJDK 21 / 17 or Android Studio JBR.",
+        "type": "string",
+        "default": "",
+        "placeholder": "/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home"
+      },
+      {
+        "key": "idleTimeout",
+        "title": "Daemon Idle Timeout",
+        "description": "Shut down an inactive workspace kotlin-lsp daemon after this duration to reclaim RAM.",
+        "type": "string",
+        "default": "10m",
+        "placeholder": "10m"
+      },
+      {
+        "key": "jvmOptions",
+        "title": "Extra JVM Options (IJ_JAVA_OPTIONS)",
+        "description": "Optional JVM flags passed to kotlin-lsp (for example: -Xmx4g).",
+        "type": "string",
+        "default": "",
+        "placeholder": "-Xmx4g"
+      }
+    ],
+    "mcpServers": [
+      {
+        "name": "kotlin-lsp",
+        "command": "node",
+        "args": ["mcp/server.mjs"]
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "storage:own" },
+    { "kind": "settings:own" }
+  ]
+}
