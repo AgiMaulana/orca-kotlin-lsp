@@ -39,6 +39,11 @@ import type {
   LspStatusSnapshot,
   PendingNavigation
 } from '../src/protocol.ts'
+import {
+  decideSmartNavigation,
+  filterOtherLocations,
+  type CursorSymbolPosition
+} from '../src/navigation.ts'
 
 type PeekTab = 'definitions' | 'references' | 'callers' | 'implementations'
 
@@ -69,6 +74,11 @@ const countDef = document.getElementById('count-def') as HTMLElement
 const countRefs = document.getElementById('count-refs') as HTMLElement
 const countCalls = document.getElementById('count-calls') as HTMLElement
 const countImpl = document.getElementById('count-impl') as HTMLElement
+const btnNavBack = document.getElementById('btn-nav-back') as HTMLButtonElement
+const btnNavForward = document.getElementById('btn-nav-forward') as HTMLButtonElement
+const contextMenuEl = document.getElementById('context-menu') as HTMLElement
+
+const isMac = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)
 
 const pillElements: Record<PeekTab, { btn: HTMLButtonElement; countEl: HTMLElement }> = {
   definitions: { btn: btnDef, countEl: countDef },
@@ -94,6 +104,7 @@ let lastLspState: LspStatusSnapshot['state'] = 'idle'
 let lastMouseCoords: { x: number; y: number } | null = null
 let cmdHoverRange: { from: number; to: number } | null = null
 let cmdKeyHeld = false
+let isEditorReadOnly = false
 
 const themeCompartment = new Compartment()
 const readOnlyCompartment = new Compartment()
@@ -221,10 +232,53 @@ function updateStatusUi(status: LspStatusSnapshot): void {
   lastLspState = status.state
   statusDot.className = `status-dot ${status.state}`
   statusDot.title = status.error ? `Error: ${status.error}` : `${status.state}: ${status.detail}`
+  if (!currentPath && view && status.workspaceRoot) {
+    void ensureDocumentResolved()
+    return
+  }
   if (becameReady && view && currentPath) {
     lastScheduledKey = null
     void inspectSymbolAt(view.state.selection.main.head, { force: true })
   }
+}
+
+let resolveInFlight: Promise<boolean> | null = null
+
+async function ensureDocumentResolved(opts?: { refreshIndex?: boolean }): Promise<boolean> {
+  if (currentPath) return true
+  if (!view) return false
+  if (resolveInFlight) return resolveInFlight
+
+  resolveInFlight = (async () => {
+    try {
+      const resolved = await orca.plugin.request('lsp.resolveDocument', {
+        text: view.state.doc.toString(),
+        refreshIndex: opts?.refreshIndex
+      })
+      currentPath = resolved.path
+      currentRelPath = resolved.relativePath
+      filePathEl.textContent =
+        resolved.relativePath || 'Unresolved Kotlin file (unsaved or outside workspace)'
+      filePathEl.title = resolved.path || ''
+      if (resolved.diagnostics.length > 0) {
+        applyDiagnostics(resolved.diagnostics)
+      }
+      if (resolved.pendingNav) {
+        jumpToLine(resolved.pendingNav.line, resolved.pendingNav.character)
+      }
+      if (currentPath) {
+        scheduleCursorInspect()
+      }
+      return Boolean(currentPath)
+    } catch (err) {
+      filePathEl.textContent = `Kotlin LSP unavailable: ${err instanceof Error ? err.message : String(err)}`
+      return false
+    } finally {
+      resolveInFlight = null
+    }
+  })()
+
+  return resolveInFlight
 }
 
 function applyTypography(t: {
@@ -237,12 +291,7 @@ function applyTypography(t: {
   if (t.lineHeight) document.documentElement.style.setProperty('--editor-line-height', String(t.lineHeight))
 }
 
-function offsetToLspPosition(offset: number): {
-  line: number
-  character: number
-  word: string
-  wordStart: number
-} {
+function offsetToLspPosition(offset: number): CursorSymbolPosition {
   const line = view.state.doc.lineAt(offset)
   const character = offset - line.from
   const text = line.text
@@ -254,7 +303,8 @@ function offsetToLspPosition(offset: number): {
     line: line.number - 1,
     character,
     word: text.slice(start, end),
-    wordStart: start
+    wordStart: start,
+    wordEnd: end
   }
 }
 
@@ -465,7 +515,7 @@ async function onPillClick(tab: PeekTab): Promise<void> {
     closePeek()
     return
   }
-  if (!view || !currentPath) {
+  if (!view || !(await ensureDocumentResolved({ refreshIndex: true }))) {
     showToast('File path not resolved in workspace yet')
     return
   }
@@ -497,19 +547,62 @@ async function onPillClick(tab: PeekTab): Promise<void> {
   else await runImplementations(head, true)
 }
 
+function currentNavPoint(): { path: string; line: number; character: number } | undefined {
+  if (!view || !currentPath) return undefined
+  const pos = offsetToLspPosition(view.state.selection.main.head)
+  return { path: currentPath, line: pos.line, character: pos.character }
+}
+
 async function navigateToLocation(
   loc: LocationItem,
-  opts?: { suppressInspect?: boolean }
+  opts?: { suppressInspect?: boolean; recordHistory?: boolean }
 ): Promise<void> {
+  const from = opts?.recordHistory === false ? undefined : currentNavPoint()
   if (currentPath && loc.path === currentPath) {
+    if (from && (from.line !== loc.line || from.character !== loc.character)) {
+      // Record same-file jump in worker history stack so Cmd+[ / Cmd+Opt+Left works uniformly
+      void orca.plugin
+        .request('lsp.openLocation', {
+          path: loc.path,
+          line: loc.line,
+          character: loc.character,
+          from
+        })
+        .catch(() => {})
+    }
     jumpToLine(loc.line, loc.character, opts)
     return
   }
   await orca.plugin.request('lsp.openLocation', {
     path: loc.path,
     line: loc.line,
-    character: loc.character
+    character: loc.character,
+    ...(from ? { from } : {})
   })
+}
+
+async function runNavigateBack(): Promise<void> {
+  try {
+    const current = currentNavPoint()
+    const res = await orca.plugin.request('lsp.navBack', current ? { current } : undefined)
+    if (!res.navigated) {
+      showToast('No previous navigation location')
+    }
+  } catch (err) {
+    showToast(`Navigate Back failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
+async function runNavigateForward(): Promise<void> {
+  try {
+    const current = currentNavPoint()
+    const res = await orca.plugin.request('lsp.navForward', current ? { current } : undefined)
+    if (!res.navigated) {
+      showToast('No forward navigation location')
+    }
+  } catch (err) {
+    showToast(`Navigate Forward failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
 }
 
 function mergeTabResult(
@@ -538,8 +631,137 @@ function mergeTabResult(
   renderPills()
 }
 
+async function runSmartNavigation(offset?: number): Promise<void> {
+  if (!view || !(await ensureDocumentResolved({ refreshIndex: true })) || !currentPath) {
+    showToast('File path not resolved in workspace yet')
+    return
+  }
+  const targetOffset = offset ?? view.state.selection.main.head
+  const pos = offsetToLspPosition(targetOffset)
+  if (!pos.word) return
+
+  const docText = view.state.doc.toString()
+  try {
+    const defRes = await orca.plugin.request('lsp.definition', {
+      path: currentPath,
+      line: pos.line,
+      character: pos.character,
+      text: docText
+    })
+    mergeTabResult(pos, 'definitions', defRes.locations)
+
+    const defDecision = decideSmartNavigation({
+      currentPath,
+      pos,
+      definitions: defRes.locations
+    })
+
+    if (defDecision.action === 'navigate') {
+      closePeek()
+      await navigateToLocation(defDecision.target)
+      if (currentPath && defDecision.target.path === currentPath && view) {
+        lastScheduledKey = null
+        void inspectSymbolAt(view.state.selection.main.head, { force: true })
+      }
+      return
+    }
+    if (defDecision.action === 'peek') {
+      openPeekTab('definitions', defDecision.locations)
+      void inspectSymbolAt(targetOffset, { force: true })
+      return
+    }
+
+    // No external definition (already on declaration, or symbol has no definition):
+    // fall back to usages (Android Studio "Go to Declaration or Usages" behavior).
+    const refRes = await orca.plugin.request('lsp.references', {
+      path: currentPath,
+      line: pos.line,
+      character: pos.character,
+      symbolLabel: pos.word || currentRelPath || 'symbol',
+      includeDeclaration: false,
+      text: docText
+    })
+    const usages = filterOtherLocations(refRes.locations, currentPath, pos)
+    mergeTabResult(pos, 'references', usages)
+
+    const refDecision = decideSmartNavigation({
+      currentPath,
+      pos,
+      definitions: [],
+      references: usages
+    })
+
+    if (refDecision.action === 'navigate') {
+      closePeek()
+      await navigateToLocation(refDecision.target)
+      if (currentPath && refDecision.target.path === currentPath && view) {
+        lastScheduledKey = null
+        void inspectSymbolAt(view.state.selection.main.head, { force: true })
+      }
+      return
+    }
+    if (refDecision.action === 'peek') {
+      openPeekTab('references', refDecision.locations)
+      void inspectSymbolAt(targetOffset, { force: true })
+      return
+    }
+
+    // Fallback to incoming callers if references returned empty
+    const callRes = await orca.plugin.request('lsp.callHierarchy', {
+      path: currentPath,
+      line: pos.line,
+      character: pos.character,
+      direction: 'incoming',
+      text: docText
+    })
+    const callers: LocationItem[] = callRes.calls.map((c) => ({
+      path: c.path,
+      relativePath: c.relativePath,
+      line: c.callSites[0]?.line ?? c.line,
+      character: c.callSites[0]?.character ?? c.character,
+      endLine: c.callSites[0]?.line ?? c.line,
+      endCharacter: c.callSites[0]?.character ?? c.character,
+      preview: c.callSites[0]?.preview || `${c.name}${c.detail ? ` — ${c.detail}` : ''}`
+    }))
+    mergeTabResult(pos, 'callers', callers, callRes.item?.name || pos.word)
+
+    const callDecision = decideSmartNavigation({
+      currentPath,
+      pos,
+      definitions: [],
+      references: [],
+      callers
+    })
+
+    if (callDecision.action === 'navigate') {
+      closePeek()
+      await navigateToLocation(callDecision.target)
+      if (currentPath && callDecision.target.path === currentPath && view) {
+        lastScheduledKey = null
+        void inspectSymbolAt(view.state.selection.main.head, { force: true })
+      }
+      return
+    }
+    if (callDecision.action === 'peek') {
+      openPeekTab('callers', callDecision.locations)
+      void inspectSymbolAt(targetOffset, { force: true })
+      return
+    }
+
+    const indexing = defRes.indexing || refRes.indexing || callRes.indexing
+    showToast(
+      indexing
+        ? 'Kotlin LSP is still indexing…'
+        : `No definition or usages found for "${pos.word || 'symbol'}"`
+    )
+    void inspectSymbolAt(targetOffset, { force: true })
+  } catch (err) {
+    showToast(`Navigation failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
 async function runDefinition(offset?: number, forcePeek = false): Promise<void> {
-  if (!view || !currentPath) {
+  if (!view || !(await ensureDocumentResolved({ refreshIndex: true })) || !currentPath) {
     showToast('File path not resolved in workspace yet')
     return
   }
@@ -560,6 +782,7 @@ async function runDefinition(offset?: number, forcePeek = false): Promise<void> 
     }
     if (res.locations.length === 1 && !forcePeek) {
       const target = res.locations[0]
+      closePeek()
       await navigateToLocation(target)
       if (currentPath && target.path === currentPath && view) {
         lastScheduledKey = null
@@ -575,7 +798,7 @@ async function runDefinition(offset?: number, forcePeek = false): Promise<void> 
 }
 
 async function runReferences(offset?: number): Promise<void> {
-  if (!view || !currentPath) {
+  if (!view || !(await ensureDocumentResolved({ refreshIndex: true })) || !currentPath) {
     showToast('File path not resolved in workspace yet')
     return
   }
@@ -601,8 +824,47 @@ async function runReferences(offset?: number): Promise<void> {
   }
 }
 
+async function runTypeDefinition(offset?: number): Promise<void> {
+  if (!view || !(await ensureDocumentResolved({ refreshIndex: true })) || !currentPath) {
+    showToast('File path not resolved in workspace yet')
+    return
+  }
+  const targetOffset = offset ?? view.state.selection.main.head
+  const pos = offsetToLspPosition(targetOffset)
+  try {
+    const res = await orca.plugin.request('lsp.typeDefinition', {
+      path: currentPath,
+      line: pos.line,
+      character: pos.character,
+      text: view.state.doc.toString()
+    })
+    if (res.locations.length === 0) {
+      showToast(
+        res.indexing
+          ? 'Kotlin LSP is still indexing…'
+          : `No type declaration found for "${pos.word || 'symbol'}"`
+      )
+      return
+    }
+    if (res.locations.length === 1) {
+      const target = res.locations[0]
+      closePeek()
+      await navigateToLocation(target)
+      if (currentPath && target.path === currentPath && view) {
+        lastScheduledKey = null
+        void inspectSymbolAt(view.state.selection.main.head, { force: true })
+      }
+    } else {
+      mergeTabResult(pos, 'definitions', res.locations)
+      openPeekTab('definitions', res.locations)
+    }
+  } catch (err) {
+    showToast(`Type declaration failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
 async function runImplementations(offset?: number, forcePeek = false): Promise<void> {
-  if (!view || !currentPath) {
+  if (!view || !(await ensureDocumentResolved({ refreshIndex: true })) || !currentPath) {
     showToast('File path not resolved in workspace yet')
     return
   }
@@ -617,6 +879,7 @@ async function runImplementations(offset?: number, forcePeek = false): Promise<v
     })
     mergeTabResult(pos, 'implementations', res.locations)
     if (res.locations.length === 1 && !forcePeek) {
+      closePeek()
       await navigateToLocation(res.locations[0])
     } else {
       openPeekTab('implementations', res.locations)
@@ -628,7 +891,7 @@ async function runImplementations(offset?: number, forcePeek = false): Promise<v
 }
 
 async function runCallHierarchy(offset?: number): Promise<void> {
-  if (!view || !currentPath) {
+  if (!view || !(await ensureDocumentResolved({ refreshIndex: true })) || !currentPath) {
     showToast('File path not resolved in workspace yet')
     return
   }
@@ -659,8 +922,196 @@ async function runCallHierarchy(offset?: number): Promise<void> {
   }
 }
 
+type ContextMenuEntry =
+  | { kind: 'separator' }
+  | {
+      kind: 'item'
+      label: string
+      shortcut?: string
+      disabled?: boolean
+      action: () => void
+    }
+
+function closeContextMenu(): void {
+  if (!contextMenuEl.classList.contains('open')) return
+  contextMenuEl.classList.remove('open')
+  contextMenuEl.innerHTML = ''
+}
+
+async function copySelectionToClipboard(): Promise<boolean> {
+  if (!view) return false
+  const sel = view.state.selection.main
+  if (sel.empty) return false
+  const text = view.state.sliceDoc(sel.from, sel.to)
+  try {
+    await navigator.clipboard.writeText(text)
+    return true
+  } catch {
+    try {
+      return document.execCommand('copy')
+    } catch {
+      return false
+    }
+  }
+}
+
+async function cutSelectionToClipboard(): Promise<void> {
+  if (!view || isEditorReadOnly) return
+  const sel = view.state.selection.main
+  if (sel.empty) return
+  const copied = await copySelectionToClipboard()
+  if (copied) {
+    view.dispatch({ changes: { from: sel.from, to: sel.to, insert: '' } })
+  }
+  view.focus()
+}
+
+async function pasteFromClipboard(): Promise<void> {
+  if (!view || isEditorReadOnly) return
+  try {
+    const text = await navigator.clipboard.readText()
+    const sel = view.state.selection.main
+    view.dispatch({
+      changes: { from: sel.from, to: sel.to, insert: text },
+      selection: { anchor: sel.from + text.length }
+    })
+    view.focus()
+  } catch {
+    showToast(`Use ${isMac ? '⌘V' : 'Ctrl+V'} to paste`)
+  }
+}
+
+function openContextMenu(clientX: number, clientY: number, offset: number | null): void {
+  if (!view) return
+  const targetOffset = offset ?? view.state.selection.main.head
+  const pos = offsetToLspPosition(targetOffset)
+  const hasSymbol = Boolean(pos.word)
+  const sel = view.state.selection.main
+  const hasSelection = !sel.empty
+
+  const entries: ContextMenuEntry[] = [
+    {
+      kind: 'item',
+      label: 'Go to Definition',
+      shortcut: isMac ? '⌘B' : 'F12',
+      disabled: !hasSymbol,
+      action: () => void runDefinition(targetOffset)
+    },
+    {
+      kind: 'item',
+      label: 'Go to Type Declaration',
+      shortcut: isMac ? '⌘⇧B' : 'Ctrl+Shift+B',
+      disabled: !hasSymbol,
+      action: () => void runTypeDefinition(targetOffset)
+    },
+    {
+      kind: 'item',
+      label: 'Go to Implementation(s)',
+      shortcut: isMac ? '⌘⌥B' : 'Ctrl+Alt+B',
+      disabled: !hasSymbol,
+      action: () => void runImplementations(targetOffset)
+    },
+    {
+      kind: 'item',
+      label: 'Find Usages',
+      shortcut: isMac ? '⌥F7' : 'Shift+F12',
+      disabled: !hasSymbol,
+      action: () => void runReferences(targetOffset)
+    },
+    {
+      kind: 'item',
+      label: 'Find Callers',
+      shortcut: isMac ? '⌃⌥H' : 'Ctrl+Alt+H',
+      disabled: !hasSymbol,
+      action: () => void runCallHierarchy(targetOffset)
+    },
+    { kind: 'separator' },
+    {
+      kind: 'item',
+      label: 'Cut',
+      shortcut: isMac ? '⌘X' : 'Ctrl+X',
+      disabled: !hasSelection || isEditorReadOnly,
+      action: () => void cutSelectionToClipboard()
+    },
+    {
+      kind: 'item',
+      label: 'Copy',
+      shortcut: isMac ? '⌘C' : 'Ctrl+C',
+      disabled: !hasSelection,
+      action: () => {
+        void copySelectionToClipboard()
+        view?.focus()
+      }
+    },
+    {
+      kind: 'item',
+      label: 'Paste',
+      shortcut: isMac ? '⌘V' : 'Ctrl+V',
+      disabled: isEditorReadOnly,
+      action: () => void pasteFromClipboard()
+    },
+    {
+      kind: 'item',
+      label: 'Select All',
+      shortcut: isMac ? '⌘A' : 'Ctrl+A',
+      action: () => {
+        if (!view) return
+        view.dispatch({ selection: { anchor: 0, head: view.state.doc.length } })
+        view.focus()
+      }
+    }
+  ]
+
+  contextMenuEl.innerHTML = ''
+  for (const entry of entries) {
+    if (entry.kind === 'separator') {
+      const sep = document.createElement('div')
+      sep.className = 'context-menu-sep'
+      sep.setAttribute('role', 'separator')
+      contextMenuEl.appendChild(sep)
+      continue
+    }
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = 'context-menu-item'
+    btn.setAttribute('role', 'menuitem')
+    btn.disabled = Boolean(entry.disabled)
+
+    const labelSpan = document.createElement('span')
+    labelSpan.textContent = entry.label
+    btn.appendChild(labelSpan)
+
+    if (entry.shortcut) {
+      const shortcutSpan = document.createElement('span')
+      shortcutSpan.className = 'context-menu-shortcut'
+      shortcutSpan.textContent = entry.shortcut
+      btn.appendChild(shortcutSpan)
+    }
+
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation()
+      closeContextMenu()
+      entry.action()
+    })
+    contextMenuEl.appendChild(btn)
+  }
+
+  // Show off-screen briefly to measure, then clamp inside viewport
+  contextMenuEl.style.left = '0px'
+  contextMenuEl.style.top = '0px'
+  contextMenuEl.classList.add('open')
+
+  const rect = contextMenuEl.getBoundingClientRect()
+  const margin = 8
+  const left = Math.max(margin, Math.min(clientX, window.innerWidth - rect.width - margin))
+  const top = Math.max(margin, Math.min(clientY, window.innerHeight - rect.height - margin))
+  contextMenuEl.style.left = `${left}px`
+  contextMenuEl.style.top = `${top}px`
+}
+
 async function bootstrap(): Promise<void> {
   const docSession = await orca.document!.session<string>()
+  isEditorReadOnly = Boolean(docSession.readOnly)
 
   // Sync Orca typography
   try {
@@ -736,12 +1187,17 @@ async function bootstrap(): Promise<void> {
         ...searchKeymap,
         ...foldKeymap,
         indentWithTab,
-        { key: 'F12', run: () => { void runDefinition(); return true } },
-        { key: 'Mod-b', run: () => { void runDefinition(); return true } },
+        { key: 'F12', run: () => { void runSmartNavigation(); return true } },
+        { key: 'Mod-b', run: () => { void runSmartNavigation(); return true } },
+        { key: 'Mod-Shift-b', run: () => { void runTypeDefinition(); return true } },
         { key: 'Shift-F12', run: () => { void runReferences(); return true } },
         { key: 'Alt-F7', run: () => { void runReferences(); return true } },
         { key: 'Mod-Alt-b', run: () => { void runImplementations(); return true } },
-        { key: 'Ctrl-Alt-h', run: () => { void runCallHierarchy(); return true } }
+        { key: 'Ctrl-Alt-h', run: () => { void runCallHierarchy(); return true } },
+        { key: 'Mod-[', run: () => { void runNavigateBack(); return true } },
+        { key: 'Mod-]', run: () => { void runNavigateForward(); return true } },
+        { key: 'Mod-Alt-ArrowLeft', run: () => { void runNavigateBack(); return true } },
+        { key: 'Mod-Alt-ArrowRight', run: () => { void runNavigateForward(); return true } }
       ]),
       EditorView.updateListener.of((update: any) => {
         if (update.docChanged && !suppressEditorChange) {
@@ -780,6 +1236,7 @@ async function bootstrap(): Promise<void> {
           return false
         },
         mousedown(event: MouseEvent, editorView: any) {
+          closeContextMenu()
           if ((event.metaKey || event.ctrlKey) && event.button === 0) {
             const pos = editorView.posAtCoords({ x: event.clientX, y: event.clientY })
             if (pos !== null) {
@@ -791,11 +1248,29 @@ async function bootstrap(): Promise<void> {
               } finally {
                 suppressCursorInspect = false
               }
-              void runDefinition(pos)
+              if (event.altKey) {
+                void runImplementations(pos)
+              } else {
+                void runSmartNavigation(pos)
+              }
               return true
             }
           }
           return false
+        },
+        contextmenu(event: MouseEvent, editorView: any) {
+          event.preventDefault()
+          clearCmdHoverLink()
+          const pos = editorView.posAtCoords({ x: event.clientX, y: event.clientY })
+          if (pos !== null) {
+            const sel = editorView.state.selection.main
+            const insideSelection = !sel.empty && pos >= sel.from && pos <= sel.to
+            if (!insideSelection) {
+              editorView.dispatch({ selection: { anchor: pos } })
+            }
+          }
+          openContextMenu(event.clientX, event.clientY, pos)
+          return true
         }
       })
     ]
@@ -805,6 +1280,27 @@ async function bootstrap(): Promise<void> {
 
   // Cursor pointer & IntelliJ-style blue underline feedback when holding Cmd / Ctrl
   window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && contextMenuEl.classList.contains('open')) {
+      e.preventDefault()
+      closeContextMenu()
+      view?.focus()
+      return
+    }
+    if (contextMenuEl.classList.contains('open') && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      e.preventDefault()
+      const items = Array.from(
+        contextMenuEl.querySelectorAll<HTMLButtonElement>('.context-menu-item:not(:disabled)')
+      )
+      if (items.length > 0) {
+        const idx = items.indexOf(document.activeElement as HTMLButtonElement)
+        const nextIdx =
+          e.key === 'ArrowDown'
+            ? (idx + 1) % items.length
+            : (idx - 1 + items.length) % items.length
+        items[nextIdx].focus()
+      }
+      return
+    }
     if (e.metaKey || e.ctrlKey) {
       cmdKeyHeld = true
       view?.dom?.classList.add('cmd-held')
@@ -818,11 +1314,19 @@ async function bootstrap(): Promise<void> {
       clearCmdHoverLink()
     }
   })
+  window.addEventListener('mousedown', (e) => {
+    if (contextMenuEl.classList.contains('open') && !contextMenuEl.contains(e.target as Node)) {
+      closeContextMenu()
+    }
+  })
+  window.addEventListener('resize', () => closeContextMenu())
+  view.scrollDOM.addEventListener('scroll', () => closeContextMenu(), { passive: true })
   window.addEventListener('blur', () => {
     cmdKeyHeld = false
     lastMouseCoords = null
     view?.dom?.classList.remove('cmd-held')
     clearCmdHoverLink()
+    closeContextMenu()
   })
 
   // External file changes (e.g. an AI agent edited this file)
@@ -840,6 +1344,10 @@ async function bootstrap(): Promise<void> {
       void orca.plugin.request('lsp.syncDocument', { path: currentPath, text: nextText }).catch(() => {})
     }
   })
+
+  // Topbar Back / Forward navigation buttons
+  btnNavBack.addEventListener('click', () => void runNavigateBack())
+  btnNavForward.addEventListener('click', () => void runNavigateForward())
 
   // Bottom result pane pill tabs
   btnDef.addEventListener('click', () => void onPillClick('definitions'))
@@ -868,26 +1376,7 @@ async function bootstrap(): Promise<void> {
 
   // Initial status + resolve file path in focused workspace
   void orca.plugin.request('lsp.status').then(updateStatusUi).catch(() => {})
-  try {
-    const resolved = await orca.plugin.request('lsp.resolveDocument', {
-      text: docSession.value
-    })
-    currentPath = resolved.path
-    currentRelPath = resolved.relativePath
-    filePathEl.textContent = resolved.relativePath || 'Unresolved Kotlin file (unsaved or outside workspace)'
-    filePathEl.title = resolved.path || ''
-    if (resolved.diagnostics.length > 0) {
-      applyDiagnostics(resolved.diagnostics)
-    }
-    if (resolved.pendingNav) {
-      jumpToLine(resolved.pendingNav.line, resolved.pendingNav.character)
-    }
-    if (currentPath) {
-      scheduleCursorInspect()
-    }
-  } catch (err) {
-    filePathEl.textContent = `Kotlin LSP unavailable: ${err instanceof Error ? err.message : String(err)}`
-  }
+  await ensureDocumentResolved()
 }
 
 void bootstrap()

@@ -8,7 +8,7 @@ import type {
 } from './protocol.ts'
 import { KotlinLspClient, type IndexingState } from './lsp/client.ts'
 import { ensureDaemon, KotlinLspError, stopDaemon, type DaemonEndpoint } from './lsp/daemon.ts'
-import { resolveKotlinFile } from './lsp/resolver.ts'
+import { invalidateWorkspaceIndex, resolveKotlinFile } from './lsp/resolver.ts'
 
 interface ActiveWorkspace {
   id: string
@@ -42,6 +42,24 @@ let currentStatus: LspStatusSnapshot = {
 let lastReferences: ReferencesSnapshot | null = null
 const pendingNavByPath = new Map<string, PendingNavigation>()
 let navNonce = 1
+
+interface NavPoint {
+  path: string
+  line: number
+  character: number
+}
+const MAX_NAV_HISTORY = 100
+const navBackStack: NavPoint[] = []
+const navForwardStack: NavPoint[] = []
+
+function pushNavBack(point: NavPoint): void {
+  const top = navBackStack[navBackStack.length - 1]
+  if (top && top.path === point.path && top.line === point.line) return
+  navBackStack.push(point)
+  if (navBackStack.length > MAX_NAV_HISTORY) {
+    navBackStack.shift()
+  }
+}
 
 async function resolveFocusedWorkspace(orca: OrcaWorkerApi): Promise<ActiveWorkspace | null> {
   try {
@@ -275,15 +293,7 @@ async function ensureSession(
           scheduleDiagnosticsPost(orca, {
             path: filePath,
             relativePath: rel && !rel.startsWith('..') ? rel : filePath,
-            diagnostics: diagnostics.map((d) => ({
-              line: d.range.start.line,
-              character: d.range.start.character,
-              endLine: d.range.end.line,
-              endCharacter: d.range.end.character,
-              severity: d.severity ?? 1,
-              message: d.message,
-              source: d.source
-            }))
+            diagnostics: mapDiagnostics(diagnostics)
           })
         },
         onLog: (line) => orca.log(line),
@@ -359,7 +369,7 @@ function mapDiagnostics(raw: { range: { start: { line: number; character: number
     endCharacter: d.range.end.character,
     severity: d.severity ?? 1,
     message: d.message,
-    source: d.source
+    ...(d.source !== undefined ? { source: d.source } : {})
   }))
 }
 
@@ -466,8 +476,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     return currentStatus
   })
 
-  orca.panels.handle('lsp.resolveDocument', async ({ text, previousPath }) => {
-    const ws = currentWorkspace || (await resolveFocusedWorkspace(orca))
+  orca.panels.handle('lsp.resolveDocument', async ({ text, previousPath, refreshIndex }) => {
+    const focused = await resolveFocusedWorkspace(orca)
+    let ws = focused || currentWorkspace
     if (!ws) {
       return { path: null, relativePath: null, workspaceRoot: null, diagnostics: [] }
     }
@@ -478,7 +489,37 @@ export default function activate(orca: OrcaWorkerApi): void {
     let confidence: 'exact' | 'symbol' | 'package' | undefined
 
     if (!resolvedPath) {
-      const match = resolveKotlinFile(ws.root, text)
+      if (refreshIndex) {
+        invalidateWorkspaceIndex(ws.root)
+      }
+      let match = resolveKotlinFile(ws.root, text)
+      if (!match && !refreshIndex) {
+        // Retry once with a fresh workspace scan in case the file was recently created
+        invalidateWorkspaceIndex(ws.root)
+        match = resolveKotlinFile(ws.root, text)
+      }
+      if (!match) {
+        // Check other open workspaces in case the tab belongs to a non-focused workspace
+        try {
+          const list = await orca.host.call('workspace.list')
+          for (const candidate of list.workspaces) {
+            if (!candidate.path || candidate.path === ws.root) continue
+            const otherMatch = resolveKotlinFile(candidate.path, text)
+            if (otherMatch && otherMatch.confidence === 'exact') {
+              ws = {
+                id: candidate.id,
+                name: candidate.name || path.basename(candidate.path),
+                root: candidate.path
+              }
+              currentWorkspace = ws
+              match = otherMatch
+              break
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
       if (match) {
         resolvedPath = match.path
         relativePath = match.relativePath
@@ -511,11 +552,18 @@ export default function activate(orca: OrcaWorkerApi): void {
       pendingNavByPath.delete(resolvedPath)
     }
 
+    if (!resolvedPath) {
+      const firstLine = (text.split(/\r?\n/).find((l) => l.trim().length > 0) || '').slice(0, 80)
+      orca.log(
+        `resolveDocument miss in ${ws.root} (len=${text.length}, firstLine=${JSON.stringify(firstLine)})`
+      )
+    }
+
     return {
       path: resolvedPath,
       relativePath,
       workspaceRoot: ws.root,
-      confidence,
+      ...(confidence ? { confidence } : {}),
       pendingNav,
       diagnostics
     }
@@ -534,6 +582,12 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('lsp.definition', async ({ path: filePath, line, character, text }) => {
     const session = await ensureSession(orca)
     const locations = await session.client.definition(filePath, line, character, text)
+    return { locations, indexing: session.client.getState().state === 'indexing' }
+  })
+
+  orca.panels.handle('lsp.typeDefinition', async ({ path: filePath, line, character, text }) => {
+    const session = await ensureSession(orca)
+    const locations = await session.client.typeDefinition(filePath, line, character, text)
     return { locations, indexing: session.client.getState().state === 'indexing' }
   })
 
@@ -646,7 +700,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       references,
       callers,
       implementations,
-      callersSymbol: callData.item?.name
+      ...(callData.item?.name ? { callersSymbol: callData.item.name } : {})
     }
   })
 
@@ -681,9 +735,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
-  orca.panels.handle('lsp.openLocation', async ({ path: targetPath, line, character }) => {
+  async function openTargetLocation(targetPath: string, line: number, character: number): Promise<boolean> {
     const ws = currentWorkspace || (await resolveFocusedWorkspace(orca))
-    if (!ws) return { opened: false }
+    if (!ws) return false
 
     const nav: PendingNavigation = {
       path: targetPath,
@@ -702,9 +756,45 @@ export default function activate(orca: OrcaWorkerApi): void {
         workspaceId: ws.id,
         path: relPath
       })
-      return { opened: true }
+      return true
     }
-    return { opened: false }
+    return false
+  }
+
+  orca.panels.handle('lsp.openLocation', async ({ path: targetPath, line, character, from }) => {
+    if (from) {
+      pushNavBack(from)
+      navForwardStack.length = 0
+    }
+    const opened = await openTargetLocation(targetPath, line, character)
+    return { opened }
+  })
+
+  orca.panels.handle('lsp.navBack', async (input) => {
+    const target = navBackStack.pop()
+    if (!target) {
+      return { navigated: false }
+    }
+    if (input?.current) {
+      navForwardStack.push(input.current)
+      if (navForwardStack.length > MAX_NAV_HISTORY) {
+        navForwardStack.shift()
+      }
+    }
+    await openTargetLocation(target.path, target.line, target.character)
+    return { navigated: true, location: target }
+  })
+
+  orca.panels.handle('lsp.navForward', async (input) => {
+    const target = navForwardStack.pop()
+    if (!target) {
+      return { navigated: false }
+    }
+    if (input?.current) {
+      pushNavBack(input.current)
+    }
+    await openTargetLocation(target.path, target.line, target.character)
+    return { navigated: true, location: target }
   })
 
   orca.panels.handle('lsp.getLastReferences', async () => lastReferences)

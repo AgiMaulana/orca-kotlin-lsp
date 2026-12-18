@@ -355,6 +355,68 @@
       .toast.show {
         opacity: 1;
       }
+      .context-menu {
+        position: fixed;
+        display: none;
+        flex-direction: column;
+        min-width: 215px;
+        padding: 4px;
+        background: var(--orca-popover, #1f1f23);
+        color: var(--orca-popover-foreground, #f4f4f5);
+        border: 1px solid var(--orca-border, rgba(255, 255, 255, 0.14));
+        border-radius: 8px;
+        box-shadow: 0 12px 28px rgba(0, 0, 0, 0.42);
+        z-index: 100;
+        user-select: none;
+      }
+      :root.light .context-menu {
+        box-shadow: 0 10px 24px rgba(0, 0, 0, 0.14);
+      }
+      .context-menu.open {
+        display: flex;
+      }
+      .context-menu-item {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        width: 100%;
+        padding: 6px 10px;
+        border: 0;
+        border-radius: 5px;
+        background: transparent;
+        color: inherit;
+        font-family: inherit;
+        font-size: 12.5px;
+        text-align: left;
+        cursor: pointer;
+      }
+      .context-menu-item:hover:not(:disabled),
+      .context-menu-item:focus-visible:not(:disabled) {
+        background: var(--orca-accent, rgba(59, 130, 246, 0.22));
+        color: var(--orca-accent-foreground, #ffffff);
+        outline: none;
+      }
+      .context-menu-item:disabled {
+        opacity: 0.4;
+        cursor: default;
+      }
+      .context-menu-shortcut {
+        font-family: var(--orca-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+        font-size: 11px;
+        color: var(--orca-muted-foreground, #a1a1aa);
+        flex-shrink: 0;
+      }
+      .context-menu-item:hover:not(:disabled) .context-menu-shortcut,
+      .context-menu-item:focus-visible:not(:disabled) .context-menu-shortcut {
+        color: inherit;
+        opacity: 0.85;
+      }
+      .context-menu-sep {
+        height: 1px;
+        margin: 4px 6px;
+        background: var(--orca-border, rgba(255, 255, 255, 0.1));
+      }
     </style>
   </head>
   <body>
@@ -363,6 +425,28 @@
         <div class="path-wrap">
           <span id="status-dot" class="status-dot" title="Kotlin LSP status"></span>
           <span id="file-path" class="file-path">Resolving Kotlin file…</span>
+        </div>
+        <div class="actions">
+          <button
+            id="btn-nav-back"
+            class="btn icon-btn"
+            aria-label="Navigate Back"
+            title="Navigate Back (⌘[ or ⌘⌥←)"
+          >
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M10 3.5L5.5 8l4.5 4.5" />
+            </svg>
+          </button>
+          <button
+            id="btn-nav-forward"
+            class="btn icon-btn"
+            aria-label="Navigate Forward"
+            title="Navigate Forward (⌘] or ⌘⌥→)"
+          >
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M6 3.5L10.5 8 6 12.5" />
+            </svg>
+          </button>
         </div>
       </div>
 
@@ -406,6 +490,7 @@
         </div>
         <div id="peek-list" class="peek-list"></div>
       </div>
+      <div id="context-menu" class="context-menu" role="menu" aria-label="Kotlin editor actions"></div>
     </div>
 
     <script type="module" src="./main.ts"></script>

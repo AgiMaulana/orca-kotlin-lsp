@@ -123,6 +123,19 @@ export function resolveKotlinFile(workspaceRoot: string, text: string): ResolveM
     }
   }
 
+  // Pass 5: exact content hash across all .kt / .kts files in the workspace
+  // (handles Gradle scripts like build.gradle.kts, files without a package declaration,
+  // or files outside standard /kotlin/ or /java/ source roots).
+  // Pre-filter by file size so we only read a handful of files even in 7,000-file repos.
+  const exactAny = findExactHash(idx.files, targetHash, text)
+  if (exactAny) {
+    return {
+      path: exactAny,
+      relativePath: path.relative(root, exactAny),
+      confidence: 'exact'
+    }
+  }
+
   return null
 }
 
@@ -185,7 +198,7 @@ function extractPackage(text: string): string | null {
 
 function extractTopLevelSymbols(text: string): string[] {
   const re =
-    /^(?:(?:public|internal|private|abstract|open|final|sealed|data|value|enum|annotation|expect|actual|fun)\s+)*(?:class|interface|object)\s+([A-Za-z_][A-Za-z0-9_]*)/gm
+    /^(?:(?:public|internal|private|abstract|open|final|sealed|data|value|enum|annotation|expect|actual|inline|suspend|fun)\s+)*(?:class|interface|object|fun)\s+(?:<[^>]+>\s+)?([A-Za-z_][A-Za-z0-9_]*)/gm
   const out: string[] = []
   let m: RegExpExecArray | null
   while ((m = re.exec(text)) !== null) {
@@ -194,9 +207,16 @@ function extractTopLevelSymbols(text: string): string[] {
   return out
 }
 
-function findExactHash(files: string[], targetHash: string): string | null {
+function findExactHash(files: string[], targetHash: string, targetText?: string): string | null {
+  const expectedBytes = targetText !== undefined ? Buffer.byteLength(targetText, 'utf8') : null
+  const lineCountTolerance = targetText !== undefined ? (targetText.match(/\n/g)?.length ?? 0) + 16 : 0
+
   for (const file of files) {
     try {
+      if (expectedBytes !== null) {
+        const size = fs.statSync(file).size
+        if (Math.abs(size - expectedBytes) > lineCountTolerance) continue
+      }
       const content = fs.readFileSync(file, 'utf8')
       if (sha256(content) === targetHash) return file
     } catch {
@@ -236,5 +256,6 @@ function pickMostSimilar(files: string[], targetText: string): string | null {
 }
 
 function sha256(text: string): string {
-  return crypto.createHash('sha256').update(text).digest('hex')
+  const normalized = text.includes('\r\n') ? text.replace(/\r\n/g, '\n') : text
+  return crypto.createHash('sha256').update(normalized).digest('hex')
 }

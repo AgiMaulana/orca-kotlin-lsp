@@ -106,7 +106,7 @@ declare module 'orca' {
       output: LspStatusSnapshot
     }
     'lsp.resolveDocument': {
-      input: { text: string; previousPath?: string }
+      input: { text: string; previousPath?: string; refreshIndex?: boolean }
       output: {
         path: string | null
         relativePath: string | null
@@ -121,6 +121,10 @@ declare module 'orca' {
       output: { ok: boolean }
     }
     'lsp.definition': {
+      input: { path: string; line: number; character: number; text?: string }
+      output: { locations: LocationItem[]; indexing: boolean }
+    }
+    'lsp.typeDefinition': {
       input: { path: string; line: number; character: number; text?: string }
       output: { locations: LocationItem[]; indexing: boolean }
     }
@@ -171,8 +175,21 @@ declare module 'orca' {
       output: { files: FileDiagnostics[] }
     }
     'lsp.openLocation': {
-      input: { path: string; line: number; character: number }
+      input: {
+        path: string
+        line: number
+        character: number
+        from?: { path: string; line: number; character: number }
+      }
       output: { opened: boolean }
+    }
+    'lsp.navBack': {
+      input?: { current?: { path: string; line: number; character: number } }
+      output: { navigated: boolean; location?: { path: string; line: number; character: number } }
+    }
+    'lsp.navForward': {
+      input?: { current?: { path: string; line: number; character: number } }
+      output: { navigated: boolean; location?: { path: string; line: number; character: number } }
     }
     'lsp.getLastReferences': {
       output: ReferencesSnapshot | null

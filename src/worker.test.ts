@@ -32,6 +32,16 @@ test('resolveKotlinFile matches Kotlin file by package and exact content hash', 
     const matchEdited = resolveKotlinFile(tmp, edited)
     assert.ok(matchEdited)
     assert.equal(matchEdited.path, file)
+
+    // Resolves .kts scripts without a package or class declaration via full-workspace exact hash
+    const gradleFile = path.join(tmp, 'feature', 'build.gradle.kts')
+    const gradleContent = 'plugins {\n    kotlin("android")\n}\n'
+    fs.writeFileSync(gradleFile, gradleContent, 'utf8')
+    invalidateWorkspaceIndex(tmp)
+    const matchGradle = resolveKotlinFile(tmp, gradleContent)
+    assert.ok(matchGradle)
+    assert.equal(matchGradle.path, gradleFile)
+    assert.equal(matchGradle.confidence, 'exact')
   } finally {
     invalidateWorkspaceIndex(tmp)
     fs.rmSync(tmp, { recursive: true, force: true })
