@@ -1,5 +1,7 @@
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
   DiagnosticItem,
@@ -406,8 +408,52 @@ function mapDiagnostics(raw: { range: { start: { line: number; character: number
   }))
 }
 
+export function getStagedMcpServerPath(cacheBaseDir?: string): string {
+  const base =
+    cacheBaseDir ||
+    process.env.ORCA_KOTLIN_LSP_CACHE ||
+    path.join(os.homedir(), '.cache', 'orca-kotlin-lsp')
+  return path.join(base, 'mcp-server.mjs')
+}
+
+export function stageMcpServer(cacheBaseDir?: string): string | null {
+  const sourcePath = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '..',
+    'mcp',
+    'server.mjs'
+  )
+  if (!fs.existsSync(sourcePath)) return null
+
+  const destPath = getStagedMcpServerPath(cacheBaseDir)
+  const destDir = path.dirname(destPath)
+  fs.mkdirSync(destDir, { recursive: true })
+
+  const sourceBytes = fs.readFileSync(sourcePath)
+  let needsWrite = true
+  try {
+    const existing = fs.readFileSync(destPath)
+    if (existing.equals(sourceBytes)) needsWrite = false
+  } catch {
+    needsWrite = true
+  }
+
+  if (needsWrite) {
+    const tmpPath = `${destPath}.${process.pid}.${Date.now()}.tmp`
+    fs.writeFileSync(tmpPath, sourceBytes, { mode: 0o755 })
+    fs.renameSync(tmpPath, destPath)
+  }
+  return destPath
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
   orcaApi = orca
+  try {
+    const staged = stageMcpServer()
+    if (staged) orca.log(`Staged MCP server at ${staged}`)
+  } catch (err) {
+    orca.log(`Failed to stage MCP server: ${err instanceof Error ? err.message : String(err)}`)
+  }
   void updateStatusBar(orca, currentStatus)
 
   // Track focused workspace changes

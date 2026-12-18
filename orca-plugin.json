@@ -129,7 +129,10 @@
       {
         "name": "kotlin-lsp",
         "command": "node",
-        "args": ["mcp/server.mjs"]
+        "args": [
+          "-e",
+          "const fs=require('fs'),os=require('os'),p=require('path'),u=require('url');const f=p.join(process.env.ORCA_KOTLIN_LSP_CACHE||p.join(os.homedir(),'.cache','orca-kotlin-lsp'),'mcp-server.mjs');const target=fs.existsSync(f)?f:p.resolve('mcp/server.mjs');if(!fs.existsSync(target)){console.error('Kotlin LSP MCP server is not staged yet. Enable the Kotlin LSP plugin in Orca and retry.');process.exit(1)}import(u.pathToFileURL(target).href).catch(e=>{console.error(e);process.exit(1)})"
+        ]
       }
     ]
   },

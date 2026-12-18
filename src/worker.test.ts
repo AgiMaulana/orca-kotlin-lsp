@@ -1,6 +1,8 @@
+import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as workerModule from './worker.ts'
 import { invalidateWorkspaceIndex, resolveKotlinFile } from './lsp/resolver.ts'
@@ -108,4 +110,59 @@ test('worker reports idle status and returns empty diagnostics when no session s
   assert.deepEqual(inspected.implementations, [])
 
   await worker.deactivate()
+})
+
+test('staged MCP server boots from an arbitrary working directory using the manifest command', () => {
+  const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-kt-mcp-cache-'))
+  try {
+    const staged = workerModule.stageMcpServer(tmpCache)
+    assert.ok(staged)
+    assert.equal(fs.existsSync(staged), true)
+
+    const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(pluginRoot, 'orca-plugin.json'), 'utf8')
+    ) as {
+      contributes: { mcpServers: Array<{ name: string; command: string; args: string[] }> }
+    }
+    const server = manifest.contributes.mcpServers[0]
+    assert.equal(server.name, 'kotlin-lsp')
+
+    const input =
+      [
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2024-11-05',
+            capabilities: {},
+            clientInfo: { name: 'test', version: '1.0' }
+          }
+        }),
+        JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })
+      ].join('\n') + '\n'
+
+    const res = spawnSync(server.command, server.args, {
+      cwd: os.tmpdir(),
+      env: { ...process.env, ORCA_KOTLIN_LSP_CACHE: tmpCache },
+      input,
+      encoding: 'utf8',
+      timeout: 10_000
+    })
+
+    assert.equal(res.status, 0, `MCP server exited with ${res.status}: ${res.stderr}`)
+    const lines = res.stdout
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((l) => JSON.parse(l))
+    assert.equal(lines.length, 2)
+    assert.equal(lines[0].id, 1)
+    assert.equal(lines[0].result.serverInfo.name, 'kotlin-lsp')
+    assert.equal(lines[1].id, 2)
+    assert.equal(lines[1].result.tools.length, 9)
+  } finally {
+    fs.rmSync(tmpCache, { recursive: true, force: true })
+  }
 })
