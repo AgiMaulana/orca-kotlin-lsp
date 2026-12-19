@@ -45,7 +45,14 @@ const refsAtom = atom<ReferencesSnapshot | null>(null)
 const symbolQuery = atom('symbolQuery', '', { persist: 'memory' })
 const symbolsAtom = atom<SymbolItem[]>([])
 const symbolsLoading = atom(false)
+const symbolsSearched = atom(false)
+const symbolsError = atom<string | null>(null)
+const symbolsIndexing = atom(false)
 const diagnosticsAtom = atom<FileDiagnostics[]>([])
+const openErrorAtom = atom<string | null>(null)
+
+let symbolSearchTimer: ReturnType<typeof setTimeout> | null = null
+let symbolSearchSeq = 0
 
 function statusTone(state: LspStatusSnapshot['state']): 'neutral' | 'accent' | 'success' | 'danger' {
   switch (state) {
@@ -90,25 +97,73 @@ async function restartLsp(): Promise<void> {
 }
 
 async function searchSymbols(query: string): Promise<void> {
+  if (symbolSearchTimer) {
+    clearTimeout(symbolSearchTimer)
+    symbolSearchTimer = null
+  }
   set(symbolQuery, query)
   const trimmed = query.trim()
+  const seq = ++symbolSearchSeq
   if (trimmed.length < 2) {
     set(symbolsAtom, [])
+    set(symbolsLoading, false)
+    set(symbolsSearched, false)
+    set(symbolsError, null)
+    set(symbolsIndexing, false)
     return
   }
   set(symbolsLoading, true)
+  set(symbolsError, null)
   try {
     const res = await plugin.request('lsp.workspaceSymbols', { query: trimmed, limit: 40 })
+    if (seq !== symbolSearchSeq) return
     set(symbolsAtom, res.symbols)
-  } catch {
+    set(symbolsIndexing, Boolean(res.indexing))
+    set(symbolsSearched, true)
+  } catch (err) {
+    if (seq !== symbolSearchSeq) return
     set(symbolsAtom, [])
+    set(symbolsError, err instanceof Error ? err.message : String(err))
+    set(symbolsSearched, true)
   } finally {
-    set(symbolsLoading, false)
+    if (seq === symbolSearchSeq) {
+      set(symbolsLoading, false)
+    }
   }
 }
 
+function handleSymbolQueryChange(query: string): void {
+  set(symbolQuery, query)
+  set(symbolsError, null)
+  if (symbolSearchTimer) {
+    clearTimeout(symbolSearchTimer)
+    symbolSearchTimer = null
+  }
+  const trimmed = query.trim()
+  if (trimmed.length < 2) {
+    symbolSearchSeq++
+    set(symbolsAtom, [])
+    set(symbolsLoading, false)
+    set(symbolsSearched, false)
+    set(symbolsIndexing, false)
+    return
+  }
+  symbolSearchTimer = setTimeout(() => {
+    symbolSearchTimer = null
+    void searchSymbols(query)
+  }, 250)
+}
+
 async function openLocation(filePath: string, line: number, character: number): Promise<void> {
-  await plugin.request('lsp.openLocation', { path: filePath, line, character })
+  set(openErrorAtom, null)
+  try {
+    const res = await plugin.request('lsp.openLocation', { path: filePath, line, character })
+    if (!res.opened) {
+      set(openErrorAtom, `Could not open ${filePath} in an Orca workspace.`)
+    }
+  } catch (err) {
+    set(openErrorAtom, err instanceof Error ? err.message : String(err))
+  }
 }
 
 async function refreshDiagnostics(): Promise<void> {
@@ -132,7 +187,24 @@ function scheduleDiagnosticsRefresh(): void {
 
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(
-    plugin.on('lsp.statusChanged', (next) => set(statusAtom, next)),
+    plugin.on('lsp.statusChanged', (next) => {
+      const prev = read(statusAtom)
+      set(statusAtom, next)
+      const workspaceChanged = prev.workspaceRoot !== next.workspaceRoot
+      const becameReady = prev.state !== 'ready' && next.state === 'ready'
+      const currentQuery = read(symbolQuery).trim()
+      if (workspaceChanged) {
+        set(openErrorAtom, null)
+        if (currentQuery.length >= 2 && next.workspaceRoot) {
+          void searchSymbols(currentQuery)
+        } else {
+          set(symbolsAtom, [])
+          set(symbolsSearched, false)
+        }
+      } else if (becameReady && currentQuery.length >= 2 && read(symbolsAtom).length === 0) {
+        void searchSymbols(currentQuery)
+      }
+    }),
     plugin.on('lsp.referencesUpdated', (next) => {
       set(refsAtom, next)
       set(activeTab, 'references')
@@ -145,6 +217,10 @@ export function setup(ctx: PanelContext): void {
         if (diagRefreshTimer) {
           clearTimeout(diagRefreshTimer)
           diagRefreshTimer = null
+        }
+        if (symbolSearchTimer) {
+          clearTimeout(symbolSearchTimer)
+          symbolSearchTimer = null
         }
       }
     }
@@ -162,7 +238,11 @@ export default function KotlinLspPanel() {
   const query = read(symbolQuery)
   const symbols = read(symbolsAtom)
   const loadingSymbols = read(symbolsLoading)
+  const hasSearchedSymbols = read(symbolsSearched)
+  const symbolSearchError = read(symbolsError)
+  const symbolSearchIndexing = read(symbolsIndexing)
   const diagFiles = read(diagnosticsAtom)
+  const openError = read(openErrorAtom)
   const totalDiags = diagFiles.reduce((acc, f) => acc + f.diagnostics.length, 0)
 
   return (
@@ -204,10 +284,19 @@ export default function KotlinLspPanel() {
         </Stack>
       </Card>
 
+      {openError ? (
+        <Text tone="danger" size="xs">
+          {openError}
+        </Text>
+      ) : null}
+
       <Tabs
         label="Kotlin LSP Views"
         value={tab}
-        onChange={(v) => set(activeTab, v as 'references' | 'symbols' | 'diagnostics')}
+        onChange={(v) => {
+          set(openErrorAtom, null)
+          set(activeTab, v as 'references' | 'symbols' | 'diagnostics')
+        }}
       >
         <Tab value="references" label="Usages" icon="search">
           <Stack gap="sm">
@@ -235,8 +324,9 @@ export default function KotlinLspPanel() {
                   </Text>
                 ) : (
                   <List label="Kotlin references">
-                    {refs.locations.map((loc) => (
+                    {refs.locations.map((loc, idx) => (
                       <ListItem
+                        key={`${loc.path}:${loc.line}:${loc.character}:${idx}`}
                         title={`${loc.relativePath}:${loc.line + 1}`}
                         description={loc.preview || `Line ${loc.line + 1}, Col ${loc.character + 1}`}
                         icon="file"
@@ -258,9 +348,14 @@ export default function KotlinLspPanel() {
               type="search"
               value={query}
               placeholder="Search classes, interfaces, functions…"
-              onChange={(val) => set(symbolQuery, val)}
+              onChange={(val) => handleSymbolQueryChange(val)}
               onSubmit={(val) => void searchSymbols(val)}
             />
+            {symbolSearchError ? (
+              <Text tone="danger" size="xs">
+                Search failed: {symbolSearchError}
+              </Text>
+            ) : null}
             {loadingSymbols ? (
               <Row gap="xs" align="center">
                 <Spinner label="Searching symbols" />
@@ -269,15 +364,28 @@ export default function KotlinLspPanel() {
                 </Text>
               </Row>
             ) : symbols.length === 0 ? (
-              <EmptyState
-                icon="code"
-                title="Workspace symbol search"
-                description="Type a Kotlin class or function name and press Enter."
-              />
+              hasSearchedSymbols && query.trim().length >= 2 ? (
+                <EmptyState
+                  icon="code"
+                  title="No symbols found"
+                  description={
+                    symbolSearchIndexing
+                      ? `No matches for "${query.trim()}" yet — Kotlin LSP is still indexing.`
+                      : `No Kotlin symbols matched "${query.trim()}".`
+                  }
+                />
+              ) : (
+                <EmptyState
+                  icon="code"
+                  title="Workspace symbol search"
+                  description="Type at least 2 characters to search Kotlin classes, interfaces, and functions."
+                />
+              )
             ) : (
               <List label="Workspace symbols">
-                {symbols.map((sym) => (
+                {symbols.map((sym, idx) => (
                   <ListItem
+                    key={`${sym.path}:${sym.line}:${sym.character}:${sym.name}:${idx}`}
                     title={sym.name}
                     description={`${sym.relativePath}:${sym.line + 1}`}
                     icon="code"
@@ -300,8 +408,9 @@ export default function KotlinLspPanel() {
             ) : (
               <List label="Kotlin diagnostics">
                 {diagFiles.flatMap((file) =>
-                  file.diagnostics.map((d) => (
+                  file.diagnostics.map((d, idx) => (
                     <ListItem
+                      key={`${file.path}:${d.line}:${d.character}:${idx}`}
                       title={`${file.relativePath}:${d.line + 1}`}
                       description={d.message}
                       icon={d.severity === 1 ? 'error' : 'warning'}

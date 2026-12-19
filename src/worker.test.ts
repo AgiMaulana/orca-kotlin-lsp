@@ -5,7 +5,11 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as workerModule from './worker.ts'
-import { invalidateWorkspaceIndex, resolveKotlinFile } from './lsp/resolver.ts'
+import {
+  invalidateWorkspaceIndex,
+  resolveKotlinFile,
+  searchWorkspaceSymbolsFallback
+} from './lsp/resolver.ts'
 import { readPortFile } from './lsp/daemon.ts'
 
 test('resolveKotlinFile matches Kotlin file by package and exact content hash', () => {
@@ -110,6 +114,102 @@ test('worker reports idle status and returns empty diagnostics when no session s
   assert.deepEqual(inspected.implementations, [])
 
   await worker.deactivate()
+})
+
+test('openLocation wakes/shows the owning workspace before calling editor.open', async () => {
+  const host = mockHost({
+    results: {
+      // Simulate Orca on the welcome screen / unfocused workspace
+      'workspace.readContext': null,
+      'workspace.list': {
+        workspaces: [
+          {
+            id: 'ws-alpha',
+            kind: 'worktree',
+            name: 'Alpha',
+            path: '/tmp/ws-alpha',
+            branch: 'main',
+            hostId: 'local'
+          },
+          {
+            id: 'ws-beta',
+            kind: 'worktree',
+            name: 'Beta',
+            path: '/tmp/ws-beta',
+            branch: 'feature/profile',
+            hostId: 'local'
+          }
+        ],
+        truncated: false
+      },
+      'workspace.open': { opened: true },
+      'editor.open': { opened: true },
+      'statusBar.update': { ok: true }
+    }
+  })
+
+  const worker = await mountWorker(workerModule, { host })
+
+  const res = await worker.request('lsp.openLocation', {
+    path: '/tmp/ws-beta/feature/profile/ProfileScreen.kt',
+    line: 24,
+    character: 4
+  })
+  assert.equal(res.opened, true)
+
+  const openCalls = host.calls.filter(
+    (c) => c.method === 'workspace.open' || c.method === 'editor.open'
+  )
+  assert.deepEqual(
+    openCalls.map((c) => ({ method: c.method, params: c.params })),
+    [
+      { method: 'workspace.open', params: { workspaceId: 'ws-beta' } },
+      {
+        method: 'editor.open',
+        params: { workspaceId: 'ws-beta', path: 'feature/profile/ProfileScreen.kt' }
+      }
+    ]
+  )
+
+  await worker.deactivate()
+})
+
+test('searchWorkspaceSymbolsFallback finds Kotlin classes and functions without LSP', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-kt-symbols-'))
+  try {
+    const dir = path.join(tmp, 'feature', 'profile', 'src', 'main', 'java', 'com', 'example')
+    fs.mkdirSync(dir, { recursive: true })
+    const file = path.join(dir, 'ProfileScreen.kt')
+    fs.writeFileSync(
+      file,
+      [
+        'package com.example',
+        '',
+        'class ProfileScreenState',
+        '',
+        '@Composable',
+        'fun ProfileScreen() {}',
+        '',
+        'fun NavGraphBuilder.navigateToProfileScreen() {}',
+        ''
+      ].join('\n'),
+      'utf8'
+    )
+
+    const hits = searchWorkspaceSymbolsFallback(tmp, 'ProfileScreen', 20)
+    assert.ok(hits.length >= 3)
+    assert.equal(hits[0].name, 'ProfileScreen')
+    assert.equal(hits[0].line, 5)
+    assert.ok(hits.some((h) => h.name === 'ProfileScreenState' && h.line === 2))
+    assert.ok(hits.some((h) => h.name === 'navigateToProfileScreen' && h.line === 7))
+
+    // CamelCase query support
+    const camelHits = searchWorkspaceSymbolsFallback(tmp, 'PS', 20)
+    assert.ok(camelHits.some((h) => h.name === 'ProfileScreen'))
+  } finally {
+    invalidateWorkspaceIndex(tmp)
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
 })
 
 test('staged MCP server boots from an arbitrary working directory using the manifest command', () => {

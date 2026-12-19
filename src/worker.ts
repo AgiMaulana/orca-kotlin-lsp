@@ -17,7 +17,11 @@ import {
   type LspRange
 } from './lsp/client.ts'
 import { ensureDaemon, KotlinLspError, stopDaemon, type DaemonEndpoint } from './lsp/daemon.ts'
-import { invalidateWorkspaceIndex, resolveKotlinFile } from './lsp/resolver.ts'
+import {
+  invalidateWorkspaceIndex,
+  resolveKotlinFile,
+  searchWorkspaceSymbolsFallback
+} from './lsp/resolver.ts'
 import {
   buildRefactorPreview,
   buildSafeDeleteWorkspaceEdit,
@@ -794,9 +798,41 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('lsp.workspaceSymbols', async ({ query, limit }) => {
-    const session = await ensureSession(orca)
-    const symbols = await session.client.workspaceSymbols(query, limit ?? 40)
-    return { symbols, indexing: session.client.getState().state === 'indexing' }
+    const focused = await resolveFocusedWorkspace(orca)
+    const ws = focused || currentWorkspace
+    if (!ws) {
+      return { symbols: [], indexing: false }
+    }
+    currentWorkspace = ws
+
+    const maxResults = limit ?? 40
+    const existing = sessions.get(ws.root)
+
+    if (existing && existing.client.isConnected()) {
+      const indexing = existing.client.getState().state === 'indexing'
+      try {
+        const symbols = await existing.client.workspaceSymbols(query, maxResults)
+        if (symbols.length > 0) {
+          return { symbols, indexing }
+        }
+      } catch (err) {
+        orca.log(
+          `workspace/symbol failed (${err instanceof Error ? err.message : String(err)}); using local fallback`
+        )
+      }
+      const fallback = searchWorkspaceSymbolsFallback(ws.root, query, maxResults)
+      return { symbols: fallback, indexing }
+    }
+
+    // Warm up kotlin-lsp in the background without blocking symbol search
+    if (!connectingSessions.has(ws.root)) {
+      void ensureSession(orca, ws.root).catch((err) =>
+        orca.log(`Background LSP start failed during workspaceSymbols: ${String(err)}`)
+      )
+    }
+
+    const fallback = searchWorkspaceSymbolsFallback(ws.root, query, maxResults)
+    return { symbols: fallback, indexing: true }
   })
 
   orca.panels.handle('lsp.diagnostics', async (input) => {
@@ -814,30 +850,131 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
-  async function openTargetLocation(targetPath: string, line: number, character: number): Promise<boolean> {
-    const ws = currentWorkspace || (await resolveFocusedWorkspace(orca))
-    if (!ws) return false
+  function relativePathWithin(root: string, targetPath: string): string | null {
+    const resolvedRoot = path.resolve(root)
+    const resolvedTarget = path.isAbsolute(targetPath)
+      ? path.resolve(targetPath)
+      : path.resolve(resolvedRoot, targetPath)
+
+    const rel = path.relative(resolvedRoot, resolvedTarget)
+    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+      return rel
+    }
+
+    try {
+      const realRoot = fs.realpathSync(resolvedRoot)
+      const realTarget = fs.realpathSync(resolvedTarget)
+      const realRel = path.relative(realRoot, realTarget)
+      if (realRel && !realRel.startsWith('..') && !path.isAbsolute(realRel)) {
+        return realRel
+      }
+    } catch {
+      // ignore if path does not exist on disk
+    }
+
+    return null
+  }
+
+  async function resolveWorkspaceForPath(
+    targetPath: string
+  ): Promise<{ workspace: ActiveWorkspace; relativePath: string } | null> {
+    const candidates: ActiveWorkspace[] = []
+    if (currentWorkspace) {
+      candidates.push(currentWorkspace)
+    }
+    const focused = await resolveFocusedWorkspace(orca)
+    if (focused && focused.root !== currentWorkspace?.root) {
+      candidates.push(focused)
+    }
+
+    for (const ws of candidates) {
+      const rel = relativePathWithin(ws.root, targetPath)
+      if (rel) {
+        return { workspace: ws, relativePath: rel }
+      }
+    }
+
+    try {
+      const list = await orca.host.call('workspace.list')
+      let best: { workspace: ActiveWorkspace; relativePath: string; rootLen: number } | null = null
+      for (const w of list.workspaces) {
+        if (!w.path) continue
+        const rel = relativePathWithin(w.path, targetPath)
+        if (!rel) continue
+        const rootLen = path.resolve(w.path).length
+        if (!best || rootLen > best.rootLen) {
+          best = {
+            workspace: {
+              id: w.id,
+              name: w.name || path.basename(w.path),
+              root: w.path
+            },
+            relativePath: rel,
+            rootLen
+          }
+        }
+      }
+      if (best) {
+        return { workspace: best.workspace, relativePath: best.relativePath }
+      }
+    } catch (err) {
+      orca.log(`Failed to list workspaces while resolving ${targetPath}: ${String(err)}`)
+    }
+
+    return null
+  }
+
+  async function openTargetLocation(
+    targetPath: string,
+    line: number,
+    character: number,
+    options?: { ensureWorkspaceVisible?: boolean }
+  ): Promise<boolean> {
+    const resolved = await resolveWorkspaceForPath(targetPath)
+    if (!resolved) {
+      orca.log(`openTargetLocation: could not match workspace for ${targetPath}`)
+      return false
+    }
+
+    const { workspace: ws, relativePath: relPath } = resolved
+    const normalizedPath = path.isAbsolute(targetPath)
+      ? path.resolve(targetPath)
+      : path.resolve(ws.root, relPath)
 
     const nav: PendingNavigation = {
-      path: targetPath,
+      path: normalizedPath,
       line,
       character,
       nonce: navNonce++
     }
-    pendingNavByPath.set(targetPath, nav)
+    pendingNavByPath.set(normalizedPath, nav)
 
     // Broadcast immediately so an already-open custom editor tab jumps right away
     orca.panels.post('lsp.navigate', nav)
 
-    const relPath = path.relative(ws.root, targetPath)
-    if (relPath && !relPath.startsWith('..') && !path.isAbsolute(relPath)) {
-      await orca.host.call('editor.open', {
-        workspaceId: ws.id,
-        path: relPath
-      })
-      return true
+    // `editor.open` opens the tab inside the workspace, while `workspace.open` shows/wakes the
+    // workspace in Orca's window (required when Orca is on the welcome screen, the workspace is
+    // sleeping, or another workspace is currently focused).
+    const focused = await resolveFocusedWorkspace(orca)
+    const shouldShowWorkspace =
+      Boolean(options?.ensureWorkspaceVisible) || !focused || focused.id !== ws.id
+
+    if (shouldShowWorkspace && orca.host.has('workspace.open')) {
+      try {
+        await orca.host.call('workspace.open', { workspaceId: ws.id })
+      } catch (err) {
+        orca.log(
+          `workspace.open failed for ${ws.id}: ${err instanceof Error ? err.message : String(err)}`
+        )
+      }
     }
-    return false
+
+    await orca.host.call('editor.open', {
+      workspaceId: ws.id,
+      path: relPath
+    })
+    currentWorkspace = ws
+    return true
   }
 
   orca.panels.handle('lsp.openLocation', async ({ path: targetPath, line, character, from }) => {
@@ -845,7 +982,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       pushNavBack(from)
       navForwardStack.length = 0
     }
-    const opened = await openTargetLocation(targetPath, line, character)
+    const opened = await openTargetLocation(targetPath, line, character, {
+      ensureWorkspaceVisible: !from
+    })
     return { opened }
   })
 
