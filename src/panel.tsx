@@ -175,7 +175,7 @@ function handleSymbolQueryChange(query: string): void {
 async function openLocation(filePath: string, line: number, character: number): Promise<void> {
   set(openErrorAtom, null)
   try {
-    const res = await plugin.request('lsp.openLocation', { path: filePath, line, character })
+    const res = await plugin.request('lsp.openLocation', { path: filePath, line, character, focusEditor: true })
     if (!res.opened) {
       set(openErrorAtom, `Could not open ${filePath} in an Orca workspace.`)
     }

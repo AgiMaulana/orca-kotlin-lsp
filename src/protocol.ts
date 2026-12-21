@@ -216,6 +216,10 @@ declare module 'orca' {
       input: { path: string }
       output: { navigation: PendingNavigation | null }
     }
+    'lsp.matchNavigation': {
+      input: { text: string; path?: string }
+      output: { navigation: PendingNavigation | null }
+    }
     'lsp.ackNavigation': {
       input: { path: string; nonce: number }
       output: { ok: boolean }
@@ -279,6 +283,7 @@ declare module 'orca' {
         path: string
         line: number
         character: number
+        focusEditor?: boolean
         from?: { path: string; line: number; character: number }
       }
       output: { opened: boolean }

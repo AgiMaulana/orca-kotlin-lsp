@@ -57,12 +57,35 @@ interface WorkspaceSession {
 const MAX_LIVE_SESSIONS = 2
 const execFileAsync = promisify(execFile)
 
-/** Orca's editor.open host method accepts a path only. The CLI can position native editors. */
-async function openNativeAtLocation(root: string, filePath: string, line: number, character: number): Promise<void> {
+function orcaCli(): string {
   const bundledCli = '/Applications/Orca.app/Contents/Resources/bin/orca'
-  const cli = process.env.ORCA_CLI_COMMAND ||
+  return process.env.ORCA_CLI_COMMAND ||
     (process.platform === 'darwin' && fs.existsSync(bundledCli) ? bundledCli : 'orca')
-  await execFileAsync(cli, [
+}
+
+let kotlinPluginKey: Promise<string> | undefined
+
+async function openKotlinEditor(filePath: string): Promise<void> {
+  kotlinPluginKey ??= (async () => {
+    const { stdout } = await execFileAsync(orcaCli(), ['plugin', 'list', '--json'], { timeout: 15_000 })
+    const plugins = JSON.parse(stdout).result?.plugins as Array<{
+      pluginKey: string; customEditors?: Array<{ id: string }>
+    }> | undefined
+    const plugin = plugins?.find((p) => p.pluginKey.endsWith('.kotlin-lsp') &&
+      p.customEditors?.some((editor) => editor.id === 'kotlin-editor'))
+    if (!plugin) throw new Error('Kotlin LSP custom editor is unavailable')
+    return plugin.pluginKey
+  })().catch((err) => {
+    kotlinPluginKey = undefined
+    throw err
+  })
+  await execFileAsync(orcaCli(), ['plugin', 'open', await kotlinPluginKey, '--editor', filePath, '--json'],
+    { timeout: 15_000, windowsHide: true })
+}
+
+/** Orca's CLI can position native editors. */
+async function openNativeAtLocation(root: string, filePath: string, line: number, character: number): Promise<void> {
+  await execFileAsync(orcaCli(), [
     'file', 'open', filePath,
     '--worktree', `path:${root}`,
     '--line', String(Math.max(0, Math.trunc(line)) + 1),
@@ -693,6 +716,19 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('lsp.pendingNavigation', async ({ path: filePath }) => ({
     navigation: pendingNavByPath.get(path.resolve(filePath)) ?? null
   }))
+  orca.panels.handle('lsp.matchNavigation', async ({ text, path: filePath }) => {
+    const exact = filePath ? pendingNavByPath.get(path.resolve(filePath)) : null
+    if (exact) return { navigation: exact }
+    const normalized = text.replace(/\r\n/g, '\n')
+    const navigation = [...pendingNavByPath.values()].reverse().find((nav) => {
+      try {
+        return fs.readFileSync(nav.path, 'utf8').replace(/\r\n/g, '\n') === normalized
+      } catch {
+        return false
+      }
+    })
+    return { navigation: navigation ?? null }
+  })
   orca.panels.handle('lsp.ackNavigation', async ({ path: filePath, nonce }) => {
     const key = path.resolve(filePath)
     if (pendingNavByPath.get(key)?.nonce === nonce) {
@@ -999,7 +1035,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     targetPath: string,
     line: number,
     character: number,
-    options?: { ensureWorkspaceVisible?: boolean }
+    options?: { ensureWorkspaceVisible?: boolean; focusEditor?: boolean }
   ): Promise<boolean> {
     const resolved = await resolveWorkspaceForPath(targetPath)
     if (!resolved) {
@@ -1041,11 +1077,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
-    if (isKotlinEditor) {
-      await orca.host.call('editor.open', {
-        workspaceId: ws.id,
-        path: relPath
-      })
+    if (isKotlinEditor && options?.focusEditor) {
+      await openKotlinEditor(normalizedPath)
+    } else if (isKotlinEditor) {
+      await orca.host.call('editor.open', { workspaceId: ws.id, path: relPath })
     } else {
       await openNativeAtLocation(ws.root, normalizedPath, line, character)
     }
@@ -1055,13 +1090,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     return true
   }
 
-  orca.panels.handle('lsp.openLocation', async ({ path: targetPath, line, character, from }) => {
+  orca.panels.handle('lsp.openLocation', async ({ path: targetPath, line, character, from, focusEditor }) => {
     if (from) {
       pushNavBack(from)
       navForwardStack.length = 0
     }
     const opened = await openTargetLocation(targetPath, line, character, {
-      ensureWorkspaceVisible: !from
+      ensureWorkspaceVisible: !from,
+      focusEditor
     })
     return { opened }
   })

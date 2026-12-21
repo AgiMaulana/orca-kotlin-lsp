@@ -115,7 +115,8 @@ test('symbols tab can toggle Find in text and display text matches', async () =>
   assert.deepEqual(opened, [{
     path: '/tmp/project/.github/workflows/ci.yml',
     line: 18,
-    character: 19
+    character: 19,
+    focusEditor: true
   }])
 
   // Toggling Find in text off switches back to symbol-only search
