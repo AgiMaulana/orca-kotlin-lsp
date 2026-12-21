@@ -786,7 +786,7 @@ async function ensureDocumentResolved(opts?: { refreshIndex?: boolean }): Promis
         applyDiagnostics(resolved.diagnostics)
       }
       if (resolved.pendingNav) {
-        jumpToLine(resolved.pendingNav.line, resolved.pendingNav.character)
+        scrollToNavigation(resolved.pendingNav)
       }
       if (currentPath) {
         scheduleCursorInspect()
@@ -856,6 +856,49 @@ function jumpToLine(
   window.setTimeout(() => {
     if (view) view.dispatch({ effects: setJumpLine.of(null) })
   }, 1900)
+}
+
+let navigationRun = 0
+
+/** A newly opened frame can receive navigation before CodeMirror has a viewport. */
+function scrollToNavigation(nav: PendingNavigation): void {
+  const run = ++navigationRun
+  let attempts = 0
+  let visibleFrames = 0
+  const scroll = () => {
+    if (run !== navigationRun || !view || currentPath !== nav.path) return
+    const line = view.state.doc.line(Math.min(Math.max(1, nav.line + 1), view.state.doc.lines))
+    const pos = Math.min(line.from + Math.max(0, nav.character), line.to)
+    view.dispatch({
+      selection: { anchor: pos },
+      effects: [EditorView.scrollIntoView(pos, { y: 'center' }), setJumpLine.of(nav.line)]
+    })
+    const bounds = view.scrollDOM.getBoundingClientRect()
+    const cursor = view.coordsAtPos(pos)
+    const visible = bounds.height > 0 && cursor && cursor.top >= bounds.top && cursor.bottom <= bounds.bottom
+    visibleFrames = visible ? visibleFrames + 1 : 0
+    if (visibleFrames >= 2) {
+      view.focus()
+      void orca.plugin.request('lsp.ackNavigation', { path: nav.path, nonce: nav.nonce }).catch(() => {})
+      window.setTimeout(() => {
+        if (run === navigationRun && view) view.dispatch({ effects: setJumpLine.of(null) })
+      }, 1900)
+      return
+    }
+    if (++attempts < 120) window.requestAnimationFrame(scroll)
+  }
+  window.requestAnimationFrame(scroll)
+}
+
+async function resumePendingNavigation(): Promise<void> {
+  if (!currentPath || !view) return
+  const filePath = currentPath
+  try {
+    const { navigation } = await orca.plugin.request('lsp.pendingNavigation', { path: filePath })
+    if (navigation && currentPath === filePath) scrollToNavigation(navigation)
+  } catch {
+    // The worker may be restarting.
+  }
 }
 
 function applyDiagnostics(items: DiagnosticItem[]): void {
@@ -2849,12 +2892,16 @@ async function bootstrap(): Promise<void> {
   })
   orca.plugin.on('lsp.navigate', (nav: PendingNavigation) => {
     if (currentPath && nav.path === currentPath) {
-      jumpToLine(nav.line, nav.character)
+      scrollToNavigation(nav)
       if (view) {
         lastScheduledKey = null
         void inspectSymbolAt(view.state.selection.main.head, { force: true })
       }
     }
+  })
+  window.addEventListener('focus', () => void resumePendingNavigation())
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) void resumePendingNavigation()
   })
 
   // Initial status + resolve file path in focused workspace

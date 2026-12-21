@@ -582,6 +582,17 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('lsp.resolveDocument', async ({ text, previousPath, refreshIndex }) => {
     const focused = await resolveFocusedWorkspace(orca)
     let ws = focused || currentWorkspace
+    const requested = [...pendingNavByPath.values()].reverse().find((nav) => {
+      try {
+        return fs.readFileSync(nav.path, 'utf8').replace(/\r\n/g, '\n') === text.replace(/\r\n/g, '\n')
+      } catch {
+        return false
+      }
+    })
+    if (requested && !previousPath) {
+      const owner = await resolveWorkspaceForPath(requested.path)
+      if (owner) ws = owner.workspace
+    }
     if (!ws) {
       return { path: null, relativePath: null, workspaceRoot: null, diagnostics: [] }
     }
@@ -590,6 +601,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     let resolvedPath = previousPath || null
     let relativePath: string | null = resolvedPath ? path.relative(ws.root, resolvedPath) : null
     let confidence: 'exact' | 'symbol' | 'package' | undefined
+
+    if (!resolvedPath) {
+      // Prefer the requested file when multiple Kotlin files have identical contents.
+      const pending = requested && relativePathWithin(ws.root, requested.path) ? requested : null
+      if (pending) {
+        resolvedPath = pending.path
+        relativePath = path.relative(ws.root, resolvedPath).split(path.sep).join('/')
+        confidence = 'exact'
+      }
+    }
 
     if (!resolvedPath) {
       if (refreshIndex) {
@@ -651,9 +672,6 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     const pendingNav = resolvedPath ? pendingNavByPath.get(resolvedPath) ?? null : null
-    if (resolvedPath && pendingNav) {
-      pendingNavByPath.delete(resolvedPath)
-    }
 
     if (!resolvedPath) {
       const firstLine = (text.split(/\r?\n/).find((l) => l.trim().length > 0) || '').slice(0, 80)
@@ -670,6 +688,17 @@ export default function activate(orca: OrcaWorkerApi): void {
       pendingNav,
       diagnostics
     }
+  })
+
+  orca.panels.handle('lsp.pendingNavigation', async ({ path: filePath }) => ({
+    navigation: pendingNavByPath.get(path.resolve(filePath)) ?? null
+  }))
+  orca.panels.handle('lsp.ackNavigation', async ({ path: filePath, nonce }) => {
+    const key = path.resolve(filePath)
+    if (pendingNavByPath.get(key)?.nonce === nonce) {
+      pendingNavByPath.delete(key)
+    }
+    return { ok: true }
   })
 
   orca.panels.handle('lsp.syncDocument', async ({ path: filePath, text }) => {
@@ -984,17 +1013,15 @@ export default function activate(orca: OrcaWorkerApi): void {
       : path.resolve(ws.root, relPath)
 
     const isKotlinEditor = /\.kts?$/i.test(normalizedPath)
+    let navigation: PendingNavigation | null = null
     if (isKotlinEditor) {
-      const nav: PendingNavigation = {
+      navigation = {
         path: normalizedPath,
         line,
         character,
         nonce: navNonce++
       }
-      pendingNavByPath.set(normalizedPath, nav)
-
-      // An already-open Kotlin editor can jump immediately.
-      orca.panels.post('lsp.navigate', nav)
+      pendingNavByPath.set(normalizedPath, navigation)
     }
 
     // `editor.open` opens the tab inside the workspace, while `workspace.open` shows/wakes the
@@ -1022,6 +1049,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     } else {
       await openNativeAtLocation(ws.root, normalizedPath, line, character)
     }
+    // Send after opening so an existing tab can scroll once it is selected.
+    if (navigation) orca.panels.post('lsp.navigate', navigation)
     currentWorkspace = ws
     return true
   }

@@ -4,6 +4,7 @@ import {
   Button,
   Card,
   Checkbox,
+  Code,
   EmptyState,
   Heading,
   Input,
@@ -50,6 +51,7 @@ const symbolsLoading = atom(false)
 const symbolsSearched = atom(false)
 const symbolsError = atom<string | null>(null)
 const symbolsIndexing = atom(false)
+const resultsQuery = atom('')
 const diagnosticsAtom = atom<FileDiagnostics[]>([])
 const openErrorAtom = atom<string | null>(null)
 
@@ -125,6 +127,7 @@ async function searchSymbols(query: string, includeTextOverride?: boolean): Prom
     })
     if (seq !== symbolSearchSeq) return
     set(symbolsAtom, res.symbols)
+    set(resultsQuery, trimmed)
     set(symbolsIndexing, Boolean(res.indexing))
     set(symbolsSearched, true)
   } catch (err) {
@@ -179,6 +182,21 @@ async function openLocation(filePath: string, line: number, character: number): 
   } catch (err) {
     set(openErrorAtom, err instanceof Error ? err.message : String(err))
   }
+}
+
+function HighlightMatch({ text, query }: { text: string; query: string }) {
+  const parts: Array<string | ReturnType<typeof Code>> = []
+  const needle = query.toLowerCase()
+  if (!needle) return <Text size="xs">{text}</Text>
+  const lower = text.toLowerCase()
+  let offset = 0
+  for (let index = lower.indexOf(needle); index !== -1; index = lower.indexOf(needle, offset)) {
+    if (index > offset) parts.push(text.slice(offset, index))
+    parts.push(<Code key={index}>{text.slice(index, index + query.length)}</Code>)
+    offset = index + query.length
+  }
+  if (offset < text.length) parts.push(text.slice(offset))
+  return <Text size="xs">{parts}</Text>
 }
 
 async function refreshDiagnostics(): Promise<void> {
@@ -262,6 +280,7 @@ export default function KotlinLspPanel() {
   const totalDiags = diagFiles.reduce((acc, f) => acc + f.diagnostics.length, 0)
   const symbolMatches = symbols.filter((s) => s.source !== 'text')
   const textMatches = symbols.filter((s) => s.source === 'text')
+  const matchedFiles = new Set(textMatches.map((s) => s.path)).size
 
   return (
     <Stack gap="md">
@@ -465,17 +484,18 @@ export default function KotlinLspPanel() {
                       <Text muted size="xs" weight="medium">
                         Text matches
                       </Text>
-                      <Badge tone="neutral">{textMatches.length}</Badge>
+                          <Text muted size="xs">{`${textMatches.length} matches in ${matchedFiles} files`}</Text>
                     </Row>
                     <List label="Text matches">
                       {textMatches.map((match, idx) => (
                         <ListItem
                           key={`text:${match.path}:${match.line}:${match.character}:${idx}`}
                           title={`${match.relativePath}:${match.line + 1}`}
-                          description={match.preview || match.name}
                           icon="file-text"
                           onPress={() => openLocation(match.path, match.line, match.character)}
-                        />
+                        >
+                          <HighlightMatch text={match.preview || match.name} query={read(resultsQuery)} />
+                        </ListItem>
                       ))}
                     </List>
                   </Stack>

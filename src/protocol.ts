@@ -212,6 +212,14 @@ declare module 'orca' {
       input: { path: string; text: string }
       output: { ok: boolean }
     }
+    'lsp.pendingNavigation': {
+      input: { path: string }
+      output: { navigation: PendingNavigation | null }
+    }
+    'lsp.ackNavigation': {
+      input: { path: string; nonce: number }
+      output: { ok: boolean }
+    }
     'lsp.definition': {
       input: { path: string; line: number; character: number; text?: string }
       output: { locations: LocationItem[]; indexing: boolean }

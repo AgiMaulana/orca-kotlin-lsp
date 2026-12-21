@@ -47,6 +47,7 @@ test('renders Kotlin LSP status and references', async () => {
 
 test('symbols tab can toggle Find in text and display text matches', async () => {
   const requests: Array<{ query: string; includeText?: boolean }> = []
+  const opened: unknown[] = []
   const host = mockHost({
     requests: {
       'lsp.status': {
@@ -61,6 +62,10 @@ test('symbols tab can toggle Find in text and display text matches', async () =>
       },
       'lsp.getLastReferences': null,
       'lsp.diagnostics': { files: [] },
+      'lsp.openLocation': (params) => {
+        opened.push(params)
+        return { opened: true }
+      },
       'lsp.workspaceSymbols': (params) => {
         const input = params as { query: string; includeText?: boolean }
         requests.push({ query: input.query, includeText: input.includeText })
@@ -106,6 +111,12 @@ test('symbols tab can toggle Find in text and display text matches', async () =>
   assert.ok(panel.find({ text: /Text matches/ }))
   assert.ok(panel.find({ label: /\.github\/workflows\/ci\.yml:19/ }))
   assert.ok(panel.find({ text: /\.\/gradlew test --write-locks/ }))
+  await panel.press({ label: /\.github\/workflows\/ci\.yml:19/ })
+  assert.deepEqual(opened, [{
+    path: '/tmp/project/.github/workflows/ci.yml',
+    line: 18,
+    character: 19
+  }])
 
   // Toggling Find in text off switches back to symbol-only search
   await panel.toggle({ label: 'Find in text' })

@@ -174,6 +174,15 @@ test('openLocation wakes/shows the owning workspace before calling editor.open',
     ]
   )
 
+  const filePath = '/tmp/ws-beta/feature/profile/ProfileScreen.kt'
+  const { navigation } = await worker.request('lsp.pendingNavigation', { path: filePath })
+  assert.ok(navigation)
+  assert.equal(navigation.line, 24)
+  await worker.request('lsp.ackNavigation', { path: filePath, nonce: navigation.nonce + 1 })
+  assert.ok((await worker.request('lsp.pendingNavigation', { path: filePath })).navigation)
+  await worker.request('lsp.ackNavigation', { path: filePath, nonce: navigation.nonce })
+  assert.equal((await worker.request('lsp.pendingNavigation', { path: filePath })).navigation, null)
+
   await worker.deactivate()
 })
 
