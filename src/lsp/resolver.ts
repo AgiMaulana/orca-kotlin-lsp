@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -12,6 +13,22 @@ const IGNORED_DIRS = new Set([
   '.cxx',
   '.kotlin'
 ])
+
+const BINARY_EXTENSIONS = new Set([
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico', '.svgz',
+  '.pdf', '.zip', '.gz', '.tar', '.bz2', '.7z', '.xz',
+  '.jar', '.aar', '.war', '.so', '.dylib', '.dll', '.exe', '.o', '.a',
+  '.class', '.dex', '.ap_', '.apk', '.aab', '.hprof',
+  '.ttf', '.otf', '.woff', '.woff2', '.eot',
+  '.mp3', '.mp4', '.mov', '.avi', '.mkv', '.wav', '.ogg', '.webm',
+  '.keystore', '.jks', '.p12', '.bin', '.db', '.sqlite', '.sqlite3'
+])
+
+const MAX_TEXT_FILE_BYTES = 1_048_576
+const MAX_MATCHES_PER_FILE = 10
+const TEXT_SEARCH_DEADLINE_MS = 1_500
+const TEXT_SEARCH_TIMEOUT_MS = 2_500
+const TEXT_SEARCH_MAX_BUFFER = 4 * 1024 * 1024
 
 export interface ResolveMatch {
   path: string
@@ -322,6 +339,299 @@ export function searchWorkspaceSymbolsFallback(
   )
 
   return results.slice(0, limit).map(({ _score: _ignored, ...item }) => item)
+}
+
+function buildTextPreview(line: string, query: string, maxLen = 160): string {
+  const trimmedStart = line.length - line.trimStart().length
+  const trimmed = line.trim()
+  if (trimmed.length <= maxLen) return trimmed
+  const matchInLine = line.toLowerCase().indexOf(query.toLowerCase())
+  const matchPos = matchInLine >= 0 ? Math.max(0, matchInLine - trimmedStart) : 0
+  if (matchPos + query.length <= maxLen) {
+    return `${trimmed.slice(0, maxLen - 1)}…`
+  }
+  const half = Math.max(0, Math.floor((maxLen - query.length) / 2))
+  const start = Math.max(0, Math.min(matchPos - half, trimmed.length - maxLen))
+  const end = Math.min(trimmed.length, start + maxLen)
+  const prefix = start > 0 ? '…' : ''
+  const suffix = end < trimmed.length ? '…' : ''
+  return `${prefix}${trimmed.slice(start, end)}${suffix}`
+}
+
+function makeTextMatchItem(
+  root: string,
+  relPath: string,
+  lineNumber0: number,
+  lineText: string,
+  query: string
+): SymbolItem {
+  const cleanLine = lineText.replace(/\r$/, '')
+  const col = cleanLine.toLowerCase().indexOf(query.toLowerCase())
+  const startChar = col >= 0 ? col : 0
+  const absPath = path.isAbsolute(relPath) ? path.resolve(relPath) : path.resolve(root, relPath)
+  const normalizedRel = path.relative(root, absPath).split(path.sep).join('/')
+  const preview = buildTextPreview(cleanLine, query)
+  return {
+    name: path.basename(absPath),
+    kind: 1, // File
+    path: absPath,
+    relativePath: normalizedRel,
+    line: lineNumber0,
+    character: startChar,
+    endLine: lineNumber0,
+    endCharacter: startChar + query.length,
+    source: 'text',
+    preview
+  }
+}
+
+interface ExecResult {
+  code: number | null
+  stdout: string
+  notFound: boolean
+}
+
+function runCommand(cmd: string, args: string[], cwd: string): Promise<ExecResult> {
+  return new Promise((resolve) => {
+    execFile(
+      cmd,
+      args,
+      {
+        cwd,
+        timeout: TEXT_SEARCH_TIMEOUT_MS,
+        maxBuffer: TEXT_SEARCH_MAX_BUFFER,
+        encoding: 'utf8',
+        windowsHide: true
+      },
+      (err, stdout) => {
+        if (!err) {
+          resolve({ code: 0, stdout: String(stdout ?? ''), notFound: false })
+          return
+        }
+        const errObj = err as NodeJS.ErrnoException & { code?: string | number; status?: number }
+        if (errObj.code === 'ENOENT') {
+          resolve({ code: null, stdout: '', notFound: true })
+          return
+        }
+        const exitCode = typeof errObj.code === 'number' ? errObj.code : null
+        resolve({ code: exitCode, stdout: String(stdout ?? ''), notFound: false })
+      }
+    )
+  })
+}
+
+async function searchTextWithRipgrep(
+  root: string,
+  query: string,
+  limit: number
+): Promise<SymbolItem[] | null> {
+  const args = [
+    '--json',
+    '--no-config',
+    '--hidden',
+    '--glob', '!.git',
+    '--glob', '!.gradle',
+    '--glob', '!.idea',
+    '--glob', '!build',
+    '--glob', '!node_modules',
+    '--glob', '!.cxx',
+    '--glob', '!.kotlin',
+    '--max-count', String(MAX_MATCHES_PER_FILE),
+    '--max-filesize', '1M',
+    '-F',
+    '-i',
+    '-e', query,
+    '--',
+    '.'
+  ]
+  const res = await runCommand('rg', args, root)
+  if (res.notFound) return null
+  // rg exit code: 0 = matches, 1 = no matches, anything else = error
+  if (res.code === 1) return []
+  if (res.code !== 0 && !res.stdout) return null
+
+  const items: SymbolItem[] = []
+  const lines = res.stdout.split('\n')
+  for (const raw of lines) {
+    if (!raw) continue
+    try {
+      const evt = JSON.parse(raw) as {
+        type?: string
+        data?: {
+          path?: { text?: string }
+          lines?: { text?: string }
+          line_number?: number
+        }
+      }
+      if (evt.type !== 'match') continue
+      const fileRel = evt.data?.path?.text
+      const lineNum = evt.data?.line_number
+      const lineText = evt.data?.lines?.text ?? ''
+      if (!fileRel || typeof lineNum !== 'number') continue
+      items.push(makeTextMatchItem(root, fileRel, Math.max(0, lineNum - 1), lineText.replace(/\n$/, ''), query))
+      if (items.length >= limit) break
+    } catch {
+      // ignore malformed lines
+    }
+  }
+  return items
+}
+
+async function searchTextWithGitGrep(
+  root: string,
+  query: string,
+  limit: number
+): Promise<SymbolItem[] | null> {
+  const args = [
+    'grep',
+    '-n',
+    '-I',
+    '-i',
+    '-F',
+    '-z',
+    '--max-count', String(MAX_MATCHES_PER_FILE),
+    '-e', query,
+    '--',
+    '.'
+  ]
+  const res = await runCommand('git', args, root)
+  if (res.notFound) return null
+  // git grep exit code: 0 = matches, 1 = no matches, 128/other = error (e.g. not a git repo)
+  if (res.code === 1) return []
+  if (res.code !== 0 && !res.stdout) return null
+
+  const items: SymbolItem[] = []
+  const rows = res.stdout.split('\n')
+  for (const row of rows) {
+    if (!row) continue
+    const firstNul = row.indexOf('\0')
+    if (firstNul === -1) continue
+    const secondNul = row.indexOf('\0', firstNul + 1)
+    if (secondNul === -1) continue
+    const fileRel = row.slice(0, firstNul)
+    const lineStr = row.slice(firstNul + 1, secondNul)
+    const lineText = row.slice(secondNul + 1)
+    const lineNum = Number.parseInt(lineStr, 10)
+    if (!fileRel || !Number.isFinite(lineNum)) continue
+    items.push(makeTextMatchItem(root, fileRel, Math.max(0, lineNum - 1), lineText, query))
+    if (items.length >= limit) break
+  }
+  return items
+}
+
+export function searchWorkspaceTextFallback(
+  workspaceRoot: string,
+  query: string,
+  limit = 40
+): SymbolItem[] {
+  const trimmed = query.trim()
+  if (trimmed.length < 2) return []
+
+  const root = path.resolve(workspaceRoot)
+  const lowerQuery = trimmed.toLowerCase()
+  const deadline = Date.now() + TEXT_SEARCH_DEADLINE_MS
+  const items: SymbolItem[] = []
+  let stopped = false
+
+  const walk = (dir: string) => {
+    if (stopped || Date.now() > deadline) {
+      stopped = true
+      return
+    }
+    let entries: fs.Dirent[]
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (stopped || items.length >= limit) {
+        stopped = true
+        return
+      }
+      if (entry.isDirectory()) {
+        if (!IGNORED_DIRS.has(entry.name)) {
+          walk(path.join(dir, entry.name))
+        }
+        continue
+      }
+      if (!entry.isFile()) continue
+      const ext = path.extname(entry.name).toLowerCase()
+      if (BINARY_EXTENSIONS.has(ext)) continue
+      const full = path.join(dir, entry.name)
+      try {
+        const stat = fs.statSync(full)
+        if (stat.size === 0 || stat.size > MAX_TEXT_FILE_BYTES) continue
+        const buf = fs.readFileSync(full)
+        const probeEnd = Math.min(buf.length, 4096)
+        if (buf.subarray(0, probeEnd).includes(0)) continue
+        const content = buf.toString('utf8')
+        if (!content.toLowerCase().includes(lowerQuery)) continue
+        const rel = path.relative(root, full)
+        const lines = content.split(/\r?\n/)
+        let fileHits = 0
+        for (let i = 0; i < lines.length; i++) {
+          if (lines[i].toLowerCase().includes(lowerQuery)) {
+            items.push(makeTextMatchItem(root, rel, i, lines[i], trimmed))
+            fileHits++
+            if (items.length >= limit || fileHits >= MAX_MATCHES_PER_FILE) break
+          }
+        }
+      } catch {
+        // ignore unreadable files
+      }
+    }
+  }
+
+  walk(root)
+  return items
+}
+
+/**
+ * Literal case-insensitive text search across workspace files (including hidden config
+ * like `.github/workflows/*.yml`, Gradle scripts, docs, and source files).
+ * Prefers ripgrep (`rg`), then `git grep`, then a bounded Node.js walk.
+ */
+export async function searchWorkspaceText(
+  workspaceRoot: string,
+  query: string,
+  limit = 40
+): Promise<SymbolItem[]> {
+  const trimmed = query.trim()
+  if (trimmed.length < 2) return []
+  const root = path.resolve(workspaceRoot)
+
+  const rgHits = await searchTextWithRipgrep(root, trimmed, limit)
+  if (rgHits !== null) return rgHits
+
+  const gitHits = await searchTextWithGitGrep(root, trimmed, limit)
+  if (gitHits !== null) return gitHits
+
+  return searchWorkspaceTextFallback(root, trimmed, limit)
+}
+
+/**
+ * Combines symbol results and text matches, deduplicating any text match on the
+ * same file and line as a symbol result.
+ */
+export function mergeSymbolAndTextResults(
+  symbolItems: SymbolItem[],
+  textItems: SymbolItem[]
+): SymbolItem[] {
+  const seen = new Set<string>()
+  const merged: SymbolItem[] = []
+  for (const sym of symbolItems) {
+    const normalized: SymbolItem = sym.source ? sym : { ...sym, source: 'symbol' }
+    seen.add(`${path.resolve(normalized.path)}:${normalized.line}`)
+    merged.push(normalized)
+  }
+  for (const item of textItems) {
+    const key = `${path.resolve(item.path)}:${item.line}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    merged.push(item.source ? item : { ...item, source: 'text' })
+  }
+  return merged
 }
 
 function getOrBuildIndex(root: string): WorkspaceIndex {

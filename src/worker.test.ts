@@ -7,8 +7,11 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as workerModule from './worker.ts'
 import {
   invalidateWorkspaceIndex,
+  mergeSymbolAndTextResults,
   resolveKotlinFile,
-  searchWorkspaceSymbolsFallback
+  searchWorkspaceSymbolsFallback,
+  searchWorkspaceText,
+  searchWorkspaceTextFallback
 } from './lsp/resolver.ts'
 import { readPortFile } from './lsp/daemon.ts'
 
@@ -206,6 +209,167 @@ test('searchWorkspaceSymbolsFallback finds Kotlin classes and functions without 
     // CamelCase query support
     const camelHits = searchWorkspaceSymbolsFallback(tmp, 'PS', 20)
     assert.ok(camelHits.some((h) => h.name === 'ProfileScreen'))
+  } finally {
+    invalidateWorkspaceIndex(tmp)
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('searchWorkspaceText finds flag-like literals across files and skips binaries/ignored dirs', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-kt-text-'))
+  try {
+    const wfDir = path.join(tmp, '.github', 'workflows')
+    const buildDir = path.join(tmp, 'build')
+    fs.mkdirSync(wfDir, { recursive: true })
+    fs.mkdirSync(buildDir, { recursive: true })
+
+    fs.writeFileSync(
+      path.join(tmp, 'README.md'),
+      'Run `./gradlew dependencies --write-locks` to refresh lockfiles.\n',
+      'utf8'
+    )
+    fs.writeFileSync(
+      path.join(wfDir, 'ci.yml'),
+      '      - run: ./gradlew test --WRITE-LOCKS\n',
+      'utf8'
+    )
+    fs.writeFileSync(
+      path.join(tmp, 'build.gradle.kts'),
+      '// see --write-locks docs\n',
+      'utf8'
+    )
+    fs.writeFileSync(
+      path.join(buildDir, 'ignored.txt'),
+      '--write-locks should be ignored in build/\n',
+      'utf8'
+    )
+    fs.writeFileSync(
+      path.join(tmp, 'binary.png'),
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x2d, 0x2d, ...Buffer.from('write-locks')])
+    )
+
+    // Verify both primary backend (rg / git grep / fallback) and pure Node fallback
+    for (const hits of [
+      await searchWorkspaceText(tmp, '--write-locks', 20),
+      searchWorkspaceTextFallback(tmp, '--write-locks', 20)
+    ]) {
+      const rels = hits.map((h) => h.relativePath).sort()
+      assert.deepEqual(rels, ['.github/workflows/ci.yml', 'README.md', 'build.gradle.kts'])
+      assert.ok(hits.every((h) => h.source === 'text'))
+      assert.ok(hits.every((h) => h.preview && h.preview.toLowerCase().includes('--write-locks')))
+      const readmeHit = hits.find((h) => h.relativePath === 'README.md')
+      assert.ok(readmeHit)
+      assert.equal(readmeHit.line, 0)
+      assert.equal(readmeHit.character, 28)
+    }
+
+    // Verify merge deduplicates symbol and text matches on the same file+line
+    const symPath = path.join(tmp, 'build.gradle.kts')
+    const merged = mergeSymbolAndTextResults(
+      [
+        {
+          name: 'BuildConfig',
+          kind: 5,
+          path: symPath,
+          relativePath: 'build.gradle.kts',
+          line: 0,
+          character: 0,
+          endLine: 0,
+          endCharacter: 11
+        }
+      ],
+      [
+        {
+          name: 'build.gradle.kts',
+          kind: 1,
+          path: symPath,
+          relativePath: 'build.gradle.kts',
+          line: 0,
+          character: 7,
+          endLine: 0,
+          endCharacter: 20,
+          source: 'text',
+          preview: '// see --write-locks docs'
+        },
+        {
+          name: 'README.md',
+          kind: 1,
+          path: path.join(tmp, 'README.md'),
+          relativePath: 'README.md',
+          line: 0,
+          character: 29,
+          endLine: 0,
+          endCharacter: 42,
+          source: 'text',
+          preview: 'Run `./gradlew dependencies --write-locks` to refresh lockfiles.'
+        }
+      ]
+    )
+    assert.equal(merged.length, 2)
+    assert.equal(merged[0].source, 'symbol')
+    assert.equal(merged[1].source, 'text')
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('worker lsp.workspaceSymbols includes text matches only when includeText is true', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-kt-worker-text-'))
+  try {
+    fs.writeFileSync(
+      path.join(tmp, 'notes.md'),
+      'Remember to pass --write-locks when updating dependencies.\n',
+      'utf8'
+    )
+    const host = mockHost({
+      settings: {
+        // Prevent background warmup from spawning a real kotlin-lsp daemon for the temp dir
+        kotlinLspPath: '/usr/bin/false'
+      },
+      results: {
+        'workspace.readContext': {
+          workspaceId: 'ws-1',
+          branch: 'main',
+          displayName: 'DemoApp',
+          terminals: []
+        },
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'ws-1',
+              kind: 'worktree',
+              name: 'DemoApp',
+              path: tmp,
+              branch: 'main',
+              hostId: 'local'
+            }
+          ],
+          truncated: false
+        },
+        'statusBar.update': { ok: true }
+      }
+    })
+
+    const worker = await mountWorker(workerModule, { host })
+
+    const symbolsOnly = await worker.request('lsp.workspaceSymbols', {
+      query: '--write-locks',
+      limit: 20
+    })
+    assert.equal(symbolsOnly.symbols.length, 0)
+    assert.equal(symbolsOnly.textSearched, false)
+
+    const withText = await worker.request('lsp.workspaceSymbols', {
+      query: '--write-locks',
+      limit: 20,
+      includeText: true
+    })
+    assert.equal(withText.textSearched, true)
+    assert.equal(withText.symbols.length, 1)
+    assert.equal(withText.symbols[0].source, 'text')
+    assert.equal(withText.symbols[0].relativePath, 'notes.md')
+
+    await worker.deactivate()
   } finally {
     invalidateWorkspaceIndex(tmp)
     fs.rmSync(tmp, { recursive: true, force: true })

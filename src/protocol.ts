@@ -39,6 +39,8 @@ export interface SymbolItem {
   character: number
   endLine: number
   endCharacter: number
+  source?: 'symbol' | 'text'
+  preview?: string
 }
 
 export interface CallHierarchyNode {
@@ -257,8 +259,8 @@ declare module 'orca' {
       output: { markdown: string | null; indexing: boolean }
     }
     'lsp.workspaceSymbols': {
-      input: { query: string; limit?: number }
-      output: { symbols: SymbolItem[]; indexing: boolean }
+      input: { query: string; limit?: number; includeText?: boolean }
+      output: { symbols: SymbolItem[]; indexing: boolean; textSearched?: boolean }
     }
     'lsp.diagnostics': {
       input?: { path?: string }

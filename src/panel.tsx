@@ -3,6 +3,7 @@ import {
   Badge,
   Button,
   Card,
+  Checkbox,
   EmptyState,
   Heading,
   Input,
@@ -43,6 +44,7 @@ const activeTab = atom<'references' | 'symbols' | 'diagnostics'>('activeTab', 'r
 })
 const refsAtom = atom<ReferencesSnapshot | null>(null)
 const symbolQuery = atom('symbolQuery', '', { persist: 'memory' })
+const symbolIncludeText = atom('symbolIncludeText', false, { persist: 'plugin' })
 const symbolsAtom = atom<SymbolItem[]>([])
 const symbolsLoading = atom(false)
 const symbolsSearched = atom(false)
@@ -96,12 +98,13 @@ async function restartLsp(): Promise<void> {
   }
 }
 
-async function searchSymbols(query: string): Promise<void> {
+async function searchSymbols(query: string, includeTextOverride?: boolean): Promise<void> {
   if (symbolSearchTimer) {
     clearTimeout(symbolSearchTimer)
     symbolSearchTimer = null
   }
   set(symbolQuery, query)
+  const includeText = includeTextOverride ?? read(symbolIncludeText)
   const trimmed = query.trim()
   const seq = ++symbolSearchSeq
   if (trimmed.length < 2) {
@@ -115,7 +118,11 @@ async function searchSymbols(query: string): Promise<void> {
   set(symbolsLoading, true)
   set(symbolsError, null)
   try {
-    const res = await plugin.request('lsp.workspaceSymbols', { query: trimmed, limit: 40 })
+    const res = await plugin.request('lsp.workspaceSymbols', {
+      query: trimmed,
+      limit: 40,
+      includeText
+    })
     if (seq !== symbolSearchSeq) return
     set(symbolsAtom, res.symbols)
     set(symbolsIndexing, Boolean(res.indexing))
@@ -129,6 +136,14 @@ async function searchSymbols(query: string): Promise<void> {
     if (seq === symbolSearchSeq) {
       set(symbolsLoading, false)
     }
+  }
+}
+
+function handleIncludeTextChange(next: boolean): void {
+  set(symbolIncludeText, next)
+  const currentQuery = read(symbolQuery)
+  if (currentQuery.trim().length >= 2) {
+    void searchSymbols(currentQuery, next)
   }
 }
 
@@ -236,6 +251,7 @@ export default function KotlinLspPanel() {
   const tab = read(activeTab)
   const refs = read(refsAtom)
   const query = read(symbolQuery)
+  const includeText = read(symbolIncludeText)
   const symbols = read(symbolsAtom)
   const loadingSymbols = read(symbolsLoading)
   const hasSearchedSymbols = read(symbolsSearched)
@@ -244,6 +260,8 @@ export default function KotlinLspPanel() {
   const diagFiles = read(diagnosticsAtom)
   const openError = read(openErrorAtom)
   const totalDiags = diagFiles.reduce((acc, f) => acc + f.diagnostics.length, 0)
+  const symbolMatches = symbols.filter((s) => s.source !== 'text')
+  const textMatches = symbols.filter((s) => s.source === 'text')
 
   return (
     <Stack gap="md">
@@ -347,10 +365,28 @@ export default function KotlinLspPanel() {
               labelHidden
               type="search"
               value={query}
-              placeholder="Search classes, interfaces, functions…"
+              placeholder={
+                includeText
+                  ? 'Search symbols and file text…'
+                  : 'Search classes, interfaces, functions…'
+              }
               onChange={(val) => handleSymbolQueryChange(val)}
               onSubmit={(val) => void searchSymbols(val)}
             />
+            <Row justify="between" align="center">
+              <Checkbox
+                label="Find in text"
+                checked={includeText}
+                onChange={handleIncludeTextChange}
+              />
+              {symbols.length > 0 ? (
+                <Text muted size="xs">
+                  {textMatches.length > 0
+                    ? `${symbolMatches.length} ${symbolMatches.length === 1 ? 'symbol' : 'symbols'} · ${textMatches.length} text`
+                    : `${symbolMatches.length} ${symbolMatches.length === 1 ? 'symbol' : 'symbols'}`}
+                </Text>
+              ) : null}
+            </Row>
             {symbolSearchError ? (
               <Text tone="danger" size="xs">
                 Search failed: {symbolSearchError}
@@ -360,39 +396,91 @@ export default function KotlinLspPanel() {
               <Row gap="xs" align="center">
                 <Spinner label="Searching symbols" />
                 <Text muted size="xs">
-                  Searching workspace…
+                  {includeText ? 'Searching symbols and text…' : 'Searching workspace…'}
                 </Text>
               </Row>
             ) : symbols.length === 0 ? (
               hasSearchedSymbols && query.trim().length >= 2 ? (
                 <EmptyState
-                  icon="code"
-                  title="No symbols found"
+                  icon={includeText ? 'search' : 'code'}
+                  title={includeText ? 'No matches found' : 'No symbols found'}
                   description={
-                    symbolSearchIndexing
-                      ? `No matches for "${query.trim()}" yet — Kotlin LSP is still indexing.`
-                      : `No Kotlin symbols matched "${query.trim()}".`
+                    includeText
+                      ? `No symbols or file text matched "${query.trim()}".`
+                      : symbolSearchIndexing
+                        ? `No matches for "${query.trim()}" yet — Kotlin LSP is still indexing.`
+                        : `No Kotlin symbols matched "${query.trim()}".`
                   }
-                />
+                >
+                  {!includeText ? (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      icon="search"
+                      onPress={() => handleIncludeTextChange(true)}
+                    >
+                      Search in text instead
+                    </Button>
+                  ) : null}
+                </EmptyState>
               ) : (
                 <EmptyState
                   icon="code"
                   title="Workspace symbol search"
-                  description="Type at least 2 characters to search Kotlin classes, interfaces, and functions."
+                  description={
+                    includeText
+                      ? 'Type at least 2 characters to search Kotlin symbols and text across workspace files.'
+                      : 'Type at least 2 characters to search Kotlin classes, interfaces, and functions.'
+                  }
                 />
               )
             ) : (
-              <List label="Workspace symbols">
-                {symbols.map((sym, idx) => (
-                  <ListItem
-                    key={`${sym.path}:${sym.line}:${sym.character}:${sym.name}:${idx}`}
-                    title={sym.name}
-                    description={`${sym.relativePath}:${sym.line + 1}`}
-                    icon="code"
-                    onPress={() => openLocation(sym.path, sym.line, sym.character)}
-                  />
-                ))}
-              </List>
+              <Stack gap="sm">
+                {symbolMatches.length > 0 ? (
+                  <Stack gap="xs">
+                    {textMatches.length > 0 ? (
+                      <Row justify="between" align="center">
+                        <Text muted size="xs" weight="medium">
+                          Symbols
+                        </Text>
+                        <Badge tone="neutral">{symbolMatches.length}</Badge>
+                      </Row>
+                    ) : null}
+                    <List label="Workspace symbols">
+                      {symbolMatches.map((sym, idx) => (
+                        <ListItem
+                          key={`${sym.path}:${sym.line}:${sym.character}:${sym.name}:${idx}`}
+                          title={sym.name}
+                          description={`${sym.relativePath}:${sym.line + 1}`}
+                          icon="code"
+                          onPress={() => openLocation(sym.path, sym.line, sym.character)}
+                        />
+                      ))}
+                    </List>
+                  </Stack>
+                ) : null}
+                {textMatches.length > 0 ? (
+                  <Stack gap="xs">
+                    <Row justify="between" align="center">
+                      <Text muted size="xs" weight="medium">
+                        Text matches
+                      </Text>
+                      <Badge tone="neutral">{textMatches.length}</Badge>
+                    </Row>
+                    <List label="Text matches">
+                      {textMatches.map((match, idx) => (
+                        <ListItem
+                          key={`text:${match.path}:${match.line}:${match.character}:${idx}`}
+                          title={`${match.relativePath}:${match.line + 1}`}
+                          description={match.preview || match.name}
+                          icon="file-text"
+                          onPress={() => openLocation(match.path, match.line, match.character)}
+                        />
+                      ))}
+                    </List>
+                  </Stack>
+                ) : null}
+              </Stack>
             )}
           </Stack>
         </Tab>

@@ -8,7 +8,8 @@ import type {
   LspStatusSnapshot,
   PendingNavigation,
   ReferencesSnapshot,
-  SafeDeleteUsageItem
+  SafeDeleteUsageItem,
+  SymbolItem
 } from './protocol.ts'
 import {
   KotlinLspClient,
@@ -19,8 +20,10 @@ import {
 import { ensureDaemon, KotlinLspError, stopDaemon, type DaemonEndpoint } from './lsp/daemon.ts'
 import {
   invalidateWorkspaceIndex,
+  mergeSymbolAndTextResults,
   resolveKotlinFile,
-  searchWorkspaceSymbolsFallback
+  searchWorkspaceSymbolsFallback,
+  searchWorkspaceText
 } from './lsp/resolver.ts'
 import {
   buildRefactorPreview,
@@ -797,31 +800,45 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { markdown: result?.markdown ?? null, indexing: existing.client.getState().state === 'indexing' }
   })
 
-  orca.panels.handle('lsp.workspaceSymbols', async ({ query, limit }) => {
+  orca.panels.handle('lsp.workspaceSymbols', async ({ query, limit, includeText }) => {
     const focused = await resolveFocusedWorkspace(orca)
     const ws = focused || currentWorkspace
     if (!ws) {
-      return { symbols: [], indexing: false }
+      return { symbols: [], indexing: false, textSearched: Boolean(includeText) }
     }
     currentWorkspace = ws
 
     const maxResults = limit ?? 40
+    const wantText = Boolean(includeText)
     const existing = sessions.get(ws.root)
 
     if (existing && existing.client.isConnected()) {
       const indexing = existing.client.getState().state === 'indexing'
+      const textPromise = wantText
+        ? searchWorkspaceText(ws.root, query, maxResults)
+        : Promise.resolve([])
+
+      let symbolResults: SymbolItem[] = []
       try {
-        const symbols = await existing.client.workspaceSymbols(query, maxResults)
-        if (symbols.length > 0) {
-          return { symbols, indexing }
-        }
+        symbolResults = await existing.client.workspaceSymbols(query, maxResults)
       } catch (err) {
         orca.log(
           `workspace/symbol failed (${err instanceof Error ? err.message : String(err)}); using local fallback`
         )
       }
-      const fallback = searchWorkspaceSymbolsFallback(ws.root, query, maxResults)
-      return { symbols: fallback, indexing }
+      if (symbolResults.length === 0) {
+        symbolResults = searchWorkspaceSymbolsFallback(ws.root, query, maxResults)
+      }
+
+      if (!wantText) {
+        return { symbols: symbolResults, indexing, textSearched: false }
+      }
+      const textResults = await textPromise
+      return {
+        symbols: mergeSymbolAndTextResults(symbolResults, textResults),
+        indexing,
+        textSearched: true
+      }
     }
 
     // Warm up kotlin-lsp in the background without blocking symbol search
@@ -832,7 +849,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     const fallback = searchWorkspaceSymbolsFallback(ws.root, query, maxResults)
-    return { symbols: fallback, indexing: true }
+    if (!wantText) {
+      return { symbols: fallback, indexing: true, textSearched: false }
+    }
+    const textResults = await searchWorkspaceText(ws.root, query, maxResults)
+    return {
+      symbols: mergeSymbolAndTextResults(fallback, textResults),
+      indexing: true,
+      textSearched: true
+    }
   })
 
   orca.panels.handle('lsp.diagnostics', async (input) => {
