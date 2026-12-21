@@ -1,6 +1,8 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
@@ -53,6 +55,21 @@ interface WorkspaceSession {
 }
 
 const MAX_LIVE_SESSIONS = 2
+const execFileAsync = promisify(execFile)
+
+/** Orca's editor.open host method accepts a path only. The CLI can position native editors. */
+async function openNativeAtLocation(root: string, filePath: string, line: number, character: number): Promise<void> {
+  const bundledCli = '/Applications/Orca.app/Contents/Resources/bin/orca'
+  const cli = process.env.ORCA_CLI_COMMAND ||
+    (process.platform === 'darwin' && fs.existsSync(bundledCli) ? bundledCli : 'orca')
+  await execFileAsync(cli, [
+    'file', 'open', filePath,
+    '--worktree', `path:${root}`,
+    '--line', String(Math.max(0, Math.trunc(line)) + 1),
+    '--column', String(Math.max(0, Math.trunc(character)) + 1),
+    '--focus', '--json'
+  ], { timeout: 15_000, windowsHide: true })
+}
 
 let orcaApi: OrcaWorkerApi | null = null
 const sessions = new Map<string, WorkspaceSession>()
@@ -966,16 +983,19 @@ export default function activate(orca: OrcaWorkerApi): void {
       ? path.resolve(targetPath)
       : path.resolve(ws.root, relPath)
 
-    const nav: PendingNavigation = {
-      path: normalizedPath,
-      line,
-      character,
-      nonce: navNonce++
-    }
-    pendingNavByPath.set(normalizedPath, nav)
+    const isKotlinEditor = /\.kts?$/i.test(normalizedPath)
+    if (isKotlinEditor) {
+      const nav: PendingNavigation = {
+        path: normalizedPath,
+        line,
+        character,
+        nonce: navNonce++
+      }
+      pendingNavByPath.set(normalizedPath, nav)
 
-    // Broadcast immediately so an already-open custom editor tab jumps right away
-    orca.panels.post('lsp.navigate', nav)
+      // An already-open Kotlin editor can jump immediately.
+      orca.panels.post('lsp.navigate', nav)
+    }
 
     // `editor.open` opens the tab inside the workspace, while `workspace.open` shows/wakes the
     // workspace in Orca's window (required when Orca is on the welcome screen, the workspace is
@@ -994,10 +1014,14 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
-    await orca.host.call('editor.open', {
-      workspaceId: ws.id,
-      path: relPath
-    })
+    if (isKotlinEditor) {
+      await orca.host.call('editor.open', {
+        workspaceId: ws.id,
+        path: relPath
+      })
+    } else {
+      await openNativeAtLocation(ws.root, normalizedPath, line, character)
+    }
     currentWorkspace = ws
     return true
   }
